@@ -377,4 +377,3 @@ func TestAdminRegisterFlow(t *testing.T) {
 		t.Fatalf("heartbeat mismatch: %d", rec.Code)
 	}
 }
-

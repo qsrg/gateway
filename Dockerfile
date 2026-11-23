@@ -21,6 +21,11 @@ FROM alpine:3.21
 RUN apk add --no-cache ca-certificates
 WORKDIR /app
 COPY --from=builder /gateway ./gateway
-COPY etc/gateway.yaml routes.yaml ./
+# 不内置开发配置（127.0.0.1 的 etcd/MySQL 在容器内无意义，评审 #10）。
+# 示例仅供参考；运行时挂载自己的配置：
+#   docker run -p 8080:8080 \
+#     -v $PWD/etc:/app/etc -v $PWD/routes.yaml:/app/routes.yaml gateway:latest
+COPY etc/gateway.yaml /app/etc/gateway.example.yaml
+COPY routes.yaml /app/routes.example.yaml
 EXPOSE 8080
-ENTRYPOINT ["./gateway", "-f", "gateway.yaml"]
+ENTRYPOINT ["./gateway"]

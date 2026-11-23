@@ -45,9 +45,9 @@ CREATE TABLE IF NOT EXISTS audits (
 
 // MySQL 是基于 MySQL 的观测存储（ADR-0003：复用业务实例、独立库、启动自动建表）。
 type MySQL struct {
-	db       *sql.DB
-	batcher  *batcher
-	stopGC   chan struct{}
+	db      *sql.DB
+	batcher *batcher
+	stopGC  chan struct{}
 }
 
 // NewMySQL 打开连接并自动建表；retentionDays 为数据保留天数（每小时清理一次）。

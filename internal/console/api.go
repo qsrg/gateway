@@ -48,14 +48,14 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 func (a *API) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	flushFailures, lastFlushErr := a.Store.FlushHealth()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"instance":      a.Instance,
-		"version":       a.Version,
-		"startedAt":     a.StartedAt,
-		"uptimeSec":     int(time.Since(a.StartedAt).Seconds()),
-		"servers":       len(a.Reg.Snapshot()),
-		"sessions":      len(a.Sessions.List()),
-		"droppedCalls":  a.Store.DroppedCalls(),
-		"flushFailures": flushFailures,
+		"instance":       a.Instance,
+		"version":        a.Version,
+		"startedAt":      a.StartedAt,
+		"uptimeSec":      int(time.Since(a.StartedAt).Seconds()),
+		"servers":        len(a.Reg.Snapshot()),
+		"sessions":       len(a.Sessions.List()),
+		"droppedCalls":   a.Store.DroppedCalls(),
+		"flushFailures":  flushFailures,
 		"lastFlushError": lastFlushErr,
 	})
 }
@@ -279,5 +279,14 @@ func readTail(path string, n int64) (string, error) {
 	if _, err := f.ReadAt(buf, offset); err != nil && len(buf) > 0 {
 		return "", err
 	}
-	return string(buf), nil
+	content := string(buf)
+	if offset > 0 {
+		// 评审 #9：从文件中部读取时丢弃不完整的起始行。
+		if idx := strings.IndexByte(content, '\n'); idx >= 0 {
+			content = content[idx+1:]
+		} else {
+			content = ""
+		}
+	}
+	return content, nil
 }

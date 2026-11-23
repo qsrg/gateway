@@ -102,7 +102,21 @@ make bench             # 基础压测（对 :8080 的网关发 tools/call）
 
 集成测试门控：`OBS_TEST_DSN`（MySQL）、`ETCD_TEST_ENDPOINTS`（etcd）环境变量设置后自动纳入。
 
-`make build` 串起前端构建 + go build；`make docker` 构建镜像。任务清单与后续迭代见 [docs/TODO.md](docs/TODO.md)。
+`make build` 串起前端构建 + go build；`make docker` 构建镜像；`make fmt` 格式化。任务清单与后续迭代见 [docs/TODO.md](docs/TODO.md)。
+
+## Docker 部署
+
+```bash
+make docker   # 构建 gateway:latest（多阶段：前端 → go → alpine 运行时）
+
+# 配置通过挂载注入（镜像不内置开发配置，示例在 /app/etc/gateway.example.yaml）
+docker run -p 8080:8080 \
+  -v $(pwd)/etc:/app/etc \
+  -v $(pwd)/routes.yaml:/app/routes.yaml \
+  gateway:latest
+```
+
+容器内 etcd/MySQL 地址需指向容器外可达地址（不要用 127.0.0.1）。
 
 冒烟（真实 etcd）已验证：注册/心跳/注销、lease 到期自动摘除、双实例 watch 共享视图、聚合与直连端点、跨 server 工具调用、会话作用域隔离、GET 405、常规 API 前缀路由与去前缀。
 

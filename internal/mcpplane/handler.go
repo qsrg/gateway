@@ -140,6 +140,9 @@ func (p *Plane) ServePost(w http.ResponseWriter, r *http.Request, scope string) 
 		writeErr(w, req.ID, errCodeGateway, "session not found (initialize first)", nil)
 		return
 	}
+	// 标记在途请求：idle 清扫跳过此会话，避免长调用被误杀（评审 #6）。
+	sess.beginRequest()
+	defer sess.endRequest()
 
 	switch req.Method {
 	case "ping":
@@ -229,19 +232,13 @@ func (p *Plane) handleToolsList(w http.ResponseWriter, r *http.Request, req *wir
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(r.Context(), p.ToolsListTimeout)
 			defer cancel()
-	cs, err := sess.upstream(ctx, info, p.Mgr)
-			if err != nil {
-				logx.Errorf("[mcp] tools/list: connect %s failed: %v", info.Name, err)
-				return // 该 server 本次列表缺席（设计共识 Q5）
-			}
-			tools, err := listToolsPaged(ctx, cs)
-			if err != nil && !isProtocolError(err) && !isCtxErr(err) {
-				// A1：传输/会话级错误时丢弃旧会话，重建后重试一次。
-				sess.invalidateUpstream(info.Name)
-				if cs2, err2 := sess.upstream(ctx, info, p.Mgr); err2 == nil {
-					tools, err = listToolsPaged(ctx, cs2)
-				}
-			}
+			var tools []*mcp.Tool
+			// A1 自愈与 tools/call 共用 withUpstream；失败则该 server 本次列表缺席（设计共识 Q5）。
+			err := p.withUpstream(ctx, sess, info, func(cs *mcp.ClientSession) error {
+				var err error
+				tools, err = listToolsPaged(ctx, cs)
+				return err
+			})
 			if err != nil {
 				logx.Errorf("[mcp] tools/list: list %s failed: %v", info.Name, err)
 				return
@@ -272,8 +269,8 @@ func (p *Plane) handleToolsList(w http.ResponseWriter, r *http.Request, req *wir
 func (p *Plane) handleToolsCall(w http.ResponseWriter, r *http.Request, req *wireRequest, sess *agentSession, scope string) {
 	// 调用信息采集（obs 为 nil 时 recordCall 为空操作）。
 	var (
-		start  = time.Now()
-		callOK bool
+		start   = time.Now()
+		callOK  bool
 		callErr string
 	)
 	defer func() {
@@ -356,25 +353,37 @@ func (p *Plane) handleToolsCall(w http.ResponseWriter, r *http.Request, req *wir
 func (p *Plane) callToolHealed(ctx context.Context, sess *agentSession, info registry.ServerInfo, toolName string, params mcp.CallToolParams) (*mcp.CallToolResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.ToolsCallTimeout)
 	defer cancel()
-	call := func() (*mcp.CallToolResult, error) {
-		cs, err := sess.upstream(ctx, info, p.Mgr)
-		if err != nil {
-			return nil, err
-		}
-		return cs.CallTool(ctx, &mcp.CallToolParams{
+	var res *mcp.CallToolResult
+	err := p.withUpstream(ctx, sess, info, func(cs *mcp.ClientSession) error {
+		var err error
+		res, err = cs.CallTool(ctx, &mcp.CallToolParams{
 			Name:           toolName,
 			Arguments:      params.Arguments,
 			InputResponses: params.InputResponses,
 			RequestState:   params.RequestState,
 		})
+		return err
+	})
+	return res, err
+}
+
+// withUpstream 在指定上游会话上执行 fn；传输/会话级错误时丢弃旧会话、重连后重试一次（A1）。
+// call 与 list 两条路径共用，避免自愈逻辑重复（评审 #7）。
+func (p *Plane) withUpstream(ctx context.Context, sess *agentSession, info registry.ServerInfo, fn func(*mcp.ClientSession) error) error {
+	run := func() error {
+		cs, err := sess.upstream(ctx, info, p.Mgr)
+		if err != nil {
+			return err
+		}
+		return fn(cs)
 	}
-	res, err := call()
+	err := run()
 	if err == nil || isProtocolError(err) || isCtxErr(err) {
-		return res, err
+		return err
 	}
 	logx.Infof("[mcp] upstream session to %s broken (%v), reconnecting once", info.Name, err)
 	sess.invalidateUpstream(info.Name)
-	return call()
+	return run()
 }
 
 func isProtocolError(err error) bool {

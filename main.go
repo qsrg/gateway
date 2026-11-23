@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	clientv3 "go.etcd.io/etcd/client/v3"
 	"github.com/zeromicro/go-zero/core/conf"
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/rest"
+	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"gateway/internal/apiplane"
 	"gateway/internal/config"

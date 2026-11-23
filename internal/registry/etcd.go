@@ -59,13 +59,26 @@ func (e *Etcd) applySnapshot(resp *clientv3.GetResponse) {
 		}
 	}
 	e.mu.Lock()
+	var removed []string
+	for name := range e.m {
+		if _, alive := m[name]; !alive {
+			removed = append(removed, name)
+		}
+	}
 	for name := range e.seen {
 		if _, alive := m[name]; !alive {
 			delete(e.seen, name)
 		}
 	}
 	e.m = m
+	fn := e.onRemove
 	e.mu.Unlock()
+	// 评审 #2：watch 断线重同步时消失的 server 同样触发清理回调。
+	if fn != nil {
+		for _, name := range removed {
+			fn(name)
+		}
+	}
 }
 
 func parseKV(key, value []byte) (ServerInfo, bool) {

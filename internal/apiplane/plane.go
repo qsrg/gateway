@@ -227,10 +227,10 @@ func (s *statusRecorder) Flush() {
 
 // RouteStatus 是控制台路由表的只读视图。
 type RouteStatus struct {
-	Routes    []RouteRuleView `json:"routes"`
-	File      string          `json:"file"`
-	ModTime   time.Time       `json:"modTime"`
-	LoadedAt  time.Time       `json:"loadedAt"`
+	Routes   []RouteRuleView `json:"routes"`
+	File     string          `json:"file"`
+	ModTime  time.Time       `json:"modTime"`
+	LoadedAt time.Time       `json:"loadedAt"`
 }
 
 type RouteRuleView struct {

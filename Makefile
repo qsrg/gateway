@@ -1,4 +1,7 @@
-.PHONY: build frontend test run e2e bench docker
+.PHONY: build frontend test run e2e bench docker fmt
+
+fmt:
+	gofmt -w .
 
 build: frontend
 	go build -o bin/gateway .

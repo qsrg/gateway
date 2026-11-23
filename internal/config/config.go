@@ -16,15 +16,15 @@ type Timeouts struct {
 
 type Config struct {
 	rest.RestConf
-	Etcd          EtcdConfig `json:"etcd"`
-	RegisterToken string     `json:"registerToken"`
-	LeaseTTL      int        `json:"leaseTTL"`
-	RoutesFile    string     `json:"routesFile"`
-	Timeouts      Timeouts   `json:"timeouts"`
-	MaxBodyMB     int        `json:"maxBodyMB"`
-	MySQLDSN      string     `json:"mysqlDSN,optional"`
-	RetentionDays int        `json:"retentionDays,optional"`
-	SessionIdleMin int       `json:"sessionIdleMin,optional"`
+	Etcd           EtcdConfig `json:"etcd"`
+	RegisterToken  string     `json:"registerToken"`
+	LeaseTTL       int        `json:"leaseTTL"`
+	RoutesFile     string     `json:"routesFile"`
+	Timeouts       Timeouts   `json:"timeouts"`
+	MaxBodyMB      int        `json:"maxBodyMB"`
+	MySQLDSN       string     `json:"mysqlDSN,optional"`
+	RetentionDays  int        `json:"retentionDays,optional"`
+	SessionIdleMin int        `json:"sessionIdleMin,optional"`
 }
 
 // SetDefaults 填充 MVP 定案的默认参数（见设计共识）。

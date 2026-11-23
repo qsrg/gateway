@@ -54,7 +54,7 @@ func main() {
 	// JSONResponse: 直接回 application/json，便于 curl 调试。
 	// DisableLocalhostProtection: 允许 127.0.0.1 来源请求（本地冒烟）。
 	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{
-		JSONResponse:              true,
+		JSONResponse:               true,
 		DisableLocalhostProtection: true,
 	})
 	log.Printf("demo mcp upstream listening on %s", *addr)

@@ -1,0 +1,8 @@
+# 构建上下文裁剪（评审 #5）
+frontend/node_modules
+internal/console/dist
+bin
+var
+.git
+.idea
+.DS_Store
