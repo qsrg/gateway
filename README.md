@@ -1,0 +1,123 @@
+# gateway — 双能力网关
+
+基于 go-zero 的单进程双能力网关：
+
+- **常规 API 面**：YAML 路由表「路径前缀 → 静态 upstream 列表」，前缀匹配 + 可选去前缀 + 轮询 + 热加载；
+- **MCP 面（聚合枢纽）**：对 Agent 暴露统一 `/mcp` 端点，合并各 MCP Server 的工具（`<server>__<tool>` 命名空间），`tools/call` 按前缀路由；另有 `/mcp/{server}` 直连端点（单 server 视图、原始工具名）。MCP Server 通过注册 API 动态注册，etcd lease + HTTP 心跳实现故障自动摘除。
+- **控制台**：内嵌 `/_console`（Vue 3 + Element Plus SPA），注册表管理、路由只读、会话列表与踢会话、调用信息、审计、日志 tail。免鉴权（信任内网，勿暴露公网）。
+
+不是模型网关（不做 LLM Provider 路由 / Key 轮换 / Token 计量）。
+
+设计共识见 [GLOSSARY.md](GLOSSARY.md)、[docs/adr/](docs/adr/)。
+
+## 快速开始
+
+依赖：Go 1.26+，etcd（本机 2379）。
+
+```bash
+go build -o bin/gateway .
+go build -o bin/demo-upstream ./cmd/demo-upstream
+
+# 起一个演示上游（echo/add 两个工具）
+./bin/demo-upstream -addr 127.0.0.1:19101
+
+# 起网关
+./bin/gateway -f etc/gateway.yaml
+```
+
+注册（心跳间隔建议 leaseTTL/3 = 20s）：
+
+```bash
+curl -X POST http://127.0.0.1:8080/_admin/mcp-servers \
+  -H 'X-Register-Token: change-me' \
+  -d '{"name":"demo1","url":"http://127.0.0.1:19101"}'
+```
+
+Agent 侧（JSON-RPC 2.0 over Streamable HTTP，`POST /mcp`）：
+
+```bash
+SID=$(curl -si -X POST http://127.0.0.1:8080/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+  | grep -i mcp-session-id | awk '{print $2}' | tr -d '\r')
+
+curl -s -X POST http://127.0.0.1:8080/mcp \
+  -H 'Content-Type: application/json' -H "Mcp-Session-Id: $SID" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+
+curl -s -X POST http://127.0.0.1:8080/mcp \
+  -H 'Content-Type: application/json' -H "Mcp-Session-Id: $SID" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"demo1__echo","arguments":{"message":"hi"}}}'
+```
+
+## 配置
+
+`etc/gateway.yaml`（全部超时/端口/TTL 可调），`routes.yaml` 为常规 API 面路由表（改文件 2s 内热加载，或 `kill -HUP`）：
+
+```yaml
+routes:
+  - prefix: /api/demo
+    stripPrefix: true      # 可选，默认 false
+    upstreams:
+      - http://127.0.0.1:19001
+      - http://127.0.0.1:19002
+```
+
+## MCP 面 API
+
+| 端点 | 方法 | 说明 |
+|---|---|---|
+| `/mcp` | POST | 统一聚合端点。支持 initialize / notifications / ping / tools/list / tools/call；批量数组不支持（解析错误）；回 application/json；GET 流 405 |
+| `/mcp/{server}` | POST | 直连端点，单 server 视图，工具名无前缀 |
+| `/mcp`、`/mcp/{server}` | DELETE | 关闭会话（含对应上游会话） |
+| `/_admin/mcp-servers` | POST | 注册 `{name,url,authHeaders}`；token 鉴权（`X-Register-Token`）；同名 409；新 server 不可达 502 |
+| `/_admin/mcp-servers/{server}` | DELETE | 注销 |
+| `/_admin/mcp-servers/{server}/heartbeat` | POST | 心跳 = 重放注册体（幂等 upsert，刷新 etcd lease）；心跳停止 → lease 到期自动摘除；lease 过期后心跳可自动重建注册 |
+
+会话语义：网关重启后会话全部失效（Agent 重连）；会话按端点作用域隔离（聚合会话不能用于直连端点）。
+
+上游错误透传：上游 JSON-RPC error 原样返回；网关自身故障（不可达/超时/未注册）返回错误码 `-32001`；不重试、不 fallback。
+
+## 代码结构
+
+```
+main.go                     组装与启动（go-zero rest + NotFound 位挂常规 API 面）
+internal/config/            配置与默认值
+internal/registry/          注册表：接口 + 内存实现（测试）+ etcd 实现（lease/watch）
+internal/mcpplane/          MCP 面：会话存储、上游管理、JSON-RPC 处理、管理 API
+internal/apiplane/          常规 API 面：路由表加载/热加载 + 反向代理
+cmd/demo-upstream/          冒烟用演示 MCP Server
+```
+
+协议实现分工：**上游（网关→MCP Server）用 modelcontextprotocol/go-sdk 客户端**（含 initialize 握手、分页）；**下游（Agent→网关）为手写的受限 JSON-RPC 层**（MVP 只支持 5 个方法，见 ADR-0001）。
+
+## 测试
+
+```bash
+go test ./...   # 单测：内存注册表 + httptest 假上游（真实 Streamable HTTP）
+```
+
+冒烟（真实 etcd）已验证：注册/心跳/注销、lease 到期自动摘除、双实例 watch 共享视图、聚合与直连端点、跨 server 工具调用、会话作用域隔离、GET 405、常规 API 前缀路由与去前缀。
+
+## 控制台
+
+打开 `http://<host>:8080/_console/`。功能：实例状态、MCP 注册表（注册/注销/工具列表/最近心跳）、路由表只读、会话列表与踢会话、调用信息（MySQL 持久化，可分页/过滤）、审计、日志 tail。
+
+- **免鉴权**（ADR-0003）：任何能连到网关的人都能注册任意 MCP Server，**控制台与管理端点不得暴露公网**。
+- 人机双入口：`/_console/api/*`（控制台，免鉴权）与 `/_admin/*`（机器调用，保留 `X-Register-Token`），共用管理逻辑。
+- 数据归属：注册表/调用/审计 = 集群级（etcd/MySQL 共享，记录带 `instance` 列可过滤）；会话/日志/路由状态 = 实例级。
+- 存储：`mysqlDSN` 配置（空 = 禁用，相关查询 503）；`calls` 异步批量写入（满则丢新并计数），`audits` 同步写；保留 `retentionDays` 天（默认 7），每小时清理；启动自动建表。
+- 日志 tail 依赖 `log: {mode: file, path: var/log}`（logx 按类型分文件 access/error/...）。
+
+### 前端开发
+
+```bash
+cd frontend && npm install
+npm run dev    # vite dev server，代理 /_console/api 到 :8080
+npm run build  # 产物到 internal/console/dist（go:embed 进二进制）
+go build -o bin/gateway .   # 前端改动后需重新编译二进制才生效
+```
+
+## MVP 边界（后续迭代候选）
+
+无鉴权/限流/熔断/灰度；无 gRPC；无 resources/prompts 聚合；无工具列表缓存与 `tools/list_changed` 订阅；单实例（多副本需 SLB + 会话粘性）；下游不做 SSE 流（进度通知不透传）；控制台无用户体系/RBAC、无路由编辑、无跨实例聚合视图。

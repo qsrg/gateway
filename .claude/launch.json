@@ -1,0 +1,15 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "higress-repo",
+      "url": "https://github.com/higress-group/higress"
+    },
+    {
+      "name": "gateway-console",
+      "runtimeExecutable": "./bin/gateway",
+      "runtimeArgs": ["-f", "etc/gateway.yaml"],
+      "port": 8080
+    }
+  ]
+}

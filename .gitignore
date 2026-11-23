@@ -1,0 +1,17 @@
+# Go
+bin/
+*.test
+*.out
+
+# 前端依赖（构建产物 internal/console/dist 入库，保证 clone 即可 go build）
+frontend/node_modules/
+
+# 运行期数据
+var/
+
+# 系统
+.DS_Store
+
+# IDE 与本地工具配置
+.idea/
+.claude/settings.local.json

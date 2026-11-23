@@ -1,0 +1,127 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"github.com/zeromicro/go-zero/core/conf"
+	"github.com/zeromicro/go-zero/core/logx"
+	"github.com/zeromicro/go-zero/rest"
+
+	"gateway/internal/apiplane"
+	"gateway/internal/config"
+	"gateway/internal/console"
+	"gateway/internal/mcpplane"
+	"gateway/internal/obs"
+	"gateway/internal/registry"
+)
+
+const version = "0.2.0"
+
+var configFile = flag.String("f", "etc/gateway.yaml", "the config file")
+
+func main() {
+	flag.Parse()
+
+	var c config.Config
+	conf.MustLoad(*configFile, &c)
+	c.SetDefaults()
+
+	instance := fmt.Sprintf("%s:%d", hostname(), c.Port)
+
+	// 观测存储：未配置 MySQL 时降级为空实现（采集丢弃，查询 503）。
+	var store obs.Store = obs.Nop{}
+	if c.MySQLDSN != "" {
+		mysqlStore, err := obs.NewMySQL(c.MySQLDSN, c.RetentionDays)
+		if err != nil {
+			panic(fmt.Errorf("mysql store: %w", err))
+		}
+		store = mysqlStore
+		defer mysqlStore.Close()
+		logx.Infof("[obs] mysql storage enabled, retention %d days", c.RetentionDays)
+	}
+
+	etcdCli, err := clientv3.New(clientv3.Config{
+		Endpoints:   c.Etcd.Endpoints,
+		DialTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		panic(err)
+	}
+	defer etcdCli.Close()
+
+	ctx := context.Background()
+	reg, err := registry.NewEtcd(ctx, etcdCli, c.Etcd.Prefix, c.LeaseTTL)
+	if err != nil {
+		panic(err)
+	}
+
+	mgr := &mcpplane.UpstreamManager{
+		ConnectTimeout: time.Duration(c.Timeouts.ConnectSec) * time.Second,
+		ClientVersion:  version,
+	}
+	plane := mcpplane.New(reg, mgr, version,
+		time.Duration(c.Timeouts.ToolsListMs)*time.Millisecond,
+		time.Duration(c.Timeouts.ToolsCallS)*time.Second,
+		int64(c.MaxBodyMB)<<20,
+	)
+	plane.Obs = store
+	plane.Instance = instance
+
+	admin := mcpplane.NewAdmin(reg, mgr, c.RegisterToken, 5*time.Second)
+	admin.Obs = store
+	admin.Instance = instance
+
+	api, err := apiplane.New(c.RoutesFile, time.Duration(c.Timeouts.ApiProxySec)*time.Second)
+	if err != nil {
+		panic(err)
+	}
+	api.Obs = store
+	api.Instance = instance
+	api.StartWatching()
+
+	consoleAPI := &console.API{
+		Reg:       reg,
+		Mgr:       mgr,
+		Admin:     admin,
+		Sessions:  plane.Store,
+		Store:     store,
+		APIPlane:  api,
+		Instance:  instance,
+		Version:   version,
+		StartedAt: time.Now(),
+		LogDir:    c.Log.Path,
+	}
+
+	// NotFound 位按前缀分发：控制台静态页面前缀优先，其余走常规 API 面。
+	staticHandler := console.StaticHandler()
+	notFound := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/_console" || strings.HasPrefix(r.URL.Path, "/_console/") {
+			staticHandler.ServeHTTP(w, r)
+			return
+		}
+		api.ServeHTTP(w, r)
+	})
+
+	server := rest.MustNewServer(c.RestConf, rest.WithNotFoundHandler(notFound))
+	server.AddRoutes(plane.Routes())
+	server.AddRoutes(admin.AdminRoutes())
+	server.AddRoutes(consoleAPI.Routes())
+
+	defer server.Stop()
+	server.Start()
+}
+
+func hostname() string {
+	h, err := os.Hostname()
+	if err != nil {
+		return "unknown"
+	}
+	return h
+}

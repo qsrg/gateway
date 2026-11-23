@@ -1,0 +1,6 @@
+routes:
+  - prefix: /api/demo
+    stripPrefix: true
+    upstreams:
+      - http://127.0.0.1:19001
+      - http://127.0.0.1:19002

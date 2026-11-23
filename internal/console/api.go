@@ -1,0 +1,280 @@
+// Package console 提供内嵌控制台：/_console/api/* 后端接口与 /_console 静态页面。
+// 鉴权模型见 ADR-0003：控制台免鉴权（信任内网），/_admin 机器通道保留 token。
+package console
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/zeromicro/go-zero/core/logx"
+
+	"gateway/internal/apiplane"
+	"gateway/internal/mcpplane"
+	"gateway/internal/obs"
+	"gateway/internal/registry"
+)
+
+// API 是控制台后端。所有写操作复用 mcpplane.Admin 的核心逻辑（Do*），不带 token。
+type API struct {
+	Reg       registry.Registry
+	Mgr       *mcpplane.UpstreamManager
+	Admin     *mcpplane.Admin
+	Sessions  *mcpplane.SessionStore
+	Store     obs.Store
+	APIPlane  *apiplane.Plane
+	Instance  string
+	Version   string
+	StartedAt time.Time
+	LogDir    string
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// HandleStatus GET /_console/api/status
+func (a *API) HandleStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"instance":     a.Instance,
+		"version":      a.Version,
+		"startedAt":    a.StartedAt,
+		"uptimeSec":    int(time.Since(a.StartedAt).Seconds()),
+		"servers":      len(a.Reg.Snapshot()),
+		"sessions":     len(a.Sessions.List()),
+		"droppedCalls": a.Store.DroppedCalls(),
+	})
+}
+
+type serverView struct {
+	Name        string            `json:"name"`
+	URL         string            `json:"url"`
+	AuthHeaders map[string]string `json:"authHeaders,omitempty"`
+	LastSeen    *time.Time        `json:"lastSeen"`
+}
+
+// HandleServers GET /_console/api/servers
+// authHeaders 的值打码（控制台不应泄露上游凭证）。
+func (a *API) HandleServers(w http.ResponseWriter, r *http.Request) {
+	snap := a.Reg.Snapshot()
+	out := make([]serverView, 0, len(snap))
+	for name, info := range snap {
+		v := serverView{Name: name, URL: info.URL}
+		if len(info.AuthHeaders) > 0 {
+			v.AuthHeaders = make(map[string]string, len(info.AuthHeaders))
+			for k := range info.AuthHeaders {
+				v.AuthHeaders[k] = "***"
+			}
+		}
+		if t, ok := a.Reg.LastSeen(name); ok {
+			v.LastSeen = &t
+		}
+		out = append(out, v)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// HandleServerTools GET /_console/api/servers/{name}/tools
+func (a *API) HandleServerTools(w http.ResponseWriter, r *http.Request, name string) {
+	info, ok := a.Reg.Snapshot()[name]
+	if !ok {
+		writeErr(w, http.StatusNotFound, "mcp server not registered: "+name)
+		return
+	}
+	tools, err := a.Mgr.ListAllTools(r.Context(), info, 5*time.Second)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "cannot list tools of "+name+": "+err.Error())
+		return
+	}
+	type toolView struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	out := make([]toolView, 0, len(tools))
+	for _, t := range tools {
+		out = append(out, toolView{Name: t.Name, Description: t.Description})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// HandleRegister POST /_console/api/servers
+func (a *API) HandleRegister(w http.ResponseWriter, r *http.Request) {
+	var info registry.ServerInfo
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&info); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json body: "+err.Error())
+		return
+	}
+	status, body := a.Admin.DoRegister(r.Context(), obs.ClientIP(r), info)
+	writeJSON(w, status, body)
+}
+
+// HandleDeregister DELETE /_console/api/servers/{name}
+func (a *API) HandleDeregister(w http.ResponseWriter, r *http.Request, name string) {
+	status, body := a.Admin.DoDeregister(r.Context(), obs.ClientIP(r), name)
+	writeJSON(w, status, body)
+}
+
+// HandleSessions GET /_console/api/sessions
+func (a *API) HandleSessions(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, a.Sessions.List())
+}
+
+// HandleKickSession DELETE /_console/api/sessions/{id}
+func (a *API) HandleKickSession(w http.ResponseWriter, r *http.Request, id string) {
+	if !a.Sessions.Delete(id) {
+		writeErr(w, http.StatusNotFound, "session not found: "+id)
+		return
+	}
+	logx.Infof("[console] session kicked: %s", id)
+	if a.Store != nil {
+		_ = a.Store.Audit(obs.AuditRecord{
+			CreatedAt: time.Now(),
+			Instance:  a.Instance,
+			SourceIP:  obs.ClientIP(r),
+			Action:    "session_kick",
+			Target:    id,
+			OK:        true,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// HandleRoutes GET /_console/api/routes
+func (a *API) HandleRoutes(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, a.APIPlane.Status())
+}
+
+// parseQuery 从 URL query 解析分页/过滤参数。
+func parseQuery(r *http.Request) obs.Query {
+	q := r.URL.Query()
+	out := obs.Query{
+		Plane:    q.Get("plane"),
+		Target:   q.Get("target"),
+		Action:   q.Get("action"),
+		Instance: q.Get("instance"),
+		Status:   q.Get("status"),
+	}
+	out.Page, _ = strconv.Atoi(q.Get("page"))
+	out.PageSize, _ = strconv.Atoi(q.Get("pageSize"))
+	for _, f := range []struct {
+		key string
+		dst *time.Time
+	}{{"from", &out.From}, {"to", &out.To}} {
+		if v := q.Get(f.key); v != "" {
+			if t, err := time.Parse(time.RFC3339, v); err == nil {
+				*f.dst = t
+			}
+		}
+	}
+	return out
+}
+
+// HandleCalls GET /_console/api/calls
+func (a *API) HandleCalls(w http.ResponseWriter, r *http.Request) {
+	page, err := a.Store.QueryCalls(parseQuery(r))
+	if err != nil {
+		if errors.Is(err, obs.ErrNoStorage) {
+			writeErr(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+// HandleAudits GET /_console/api/audits
+func (a *API) HandleAudits(w http.ResponseWriter, r *http.Request) {
+	page, err := a.Store.QueryAudits(parseQuery(r))
+	if err != nil {
+		if errors.Is(err, obs.ErrNoStorage) {
+			writeErr(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+// logFiles 是允许 tail 的日志文件白名单（logx 按类型分文件）。
+var logFiles = map[string]bool{
+	"access": true, "error": true, "severe": true, "slow": true, "stat": true,
+}
+
+// HandleLogs GET /_console/api/logs?file=access&lines=200&level=error
+func (a *API) HandleLogs(w http.ResponseWriter, r *http.Request) {
+	file := r.URL.Query().Get("file")
+	if file == "" {
+		file = "access"
+	}
+	if !logFiles[file] {
+		writeErr(w, http.StatusBadRequest, "file must be one of access/error/severe/slow/stat")
+		return
+	}
+	lines, _ := strconv.Atoi(r.URL.Query().Get("lines"))
+	if lines < 1 || lines > 2000 {
+		lines = 200
+	}
+	level := r.URL.Query().Get("level")
+	path := filepath.Join(a.LogDir, file+".log")
+	content, err := readTail(path, 1<<20)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeJSON(w, http.StatusOK, map[string]any{"file": file, "lines": []string{}})
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var out []string
+	for _, line := range strings.Split(content, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if level != "" && !strings.Contains(line, `"level":"`+level+`"`) {
+			continue
+		}
+		out = append(out, line)
+	}
+	if len(out) > lines {
+		out = out[len(out)-lines:]
+	}
+	if out == nil {
+		out = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"file": file, "lines": out})
+}
+
+// readTail 读文件末尾至多 n 字节（避免大文件全量读入）。
+func readTail(path string, n int64) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	offset := st.Size() - n
+	if offset < 0 {
+		offset = 0
+	}
+	buf := make([]byte, st.Size()-offset)
+	if _, err := f.ReadAt(buf, offset); err != nil && len(buf) > 0 {
+		return "", err
+	}
+	return string(buf), nil
+}
