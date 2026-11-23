@@ -20,9 +20,10 @@ type Etcd struct {
 	prefix string
 	ttl    int
 
-	mu   sync.RWMutex
-	m    map[string]ServerInfo
-	seen map[string]time.Time
+	mu       sync.RWMutex
+	m        map[string]ServerInfo
+	seen     map[string]time.Time
+	onRemove func(name string)
 }
 
 func NewEtcd(ctx context.Context, cli *clientv3.Client, prefix string, ttl int) (*Etcd, error) {
@@ -35,7 +36,11 @@ func NewEtcd(ctx context.Context, cli *clientv3.Client, prefix string, ttl int) 
 	}
 	resp, err := cli.Get(ctx, prefix, clientv3.WithPrefix())
 	if err != nil {
-		return nil, err
+		// A5：etcd 暂时不可用不再 panic——空注册表启动，watch 循环会持续重同步，
+		// etcd 恢复后自动进入正常服务。
+		logx.Errorf("[registry] initial snapshot failed (%v), starting with empty registry; will resync", err)
+		go e.watch(0)
+		return e, nil
 	}
 	e.applySnapshot(resp)
 	go e.watch(resp.Header.Revision + 1)
@@ -120,6 +125,12 @@ func (e *Etcd) LastSeen(name string) (time.Time, bool) {
 	return t, ok
 }
 
+func (e *Etcd) SetOnRemove(fn func(name string)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.onRemove = fn
+}
+
 // watch 持续监听前缀；通道断开（etcd 故障/压缩）后重做快照并续 watch。
 func (e *Etcd) watch(startRev int64) {
 	rev := startRev
@@ -131,6 +142,7 @@ func (e *Etcd) watch(startRev int64) {
 				break
 			}
 			e.mu.Lock()
+			var removed []string
 			for _, ev := range wresp.Events {
 				name := strings.TrimPrefix(string(ev.Kv.Key), e.prefix+"/")
 				switch ev.Type {
@@ -145,10 +157,18 @@ func (e *Etcd) watch(startRev int64) {
 				case clientv3.EventTypeDelete:
 					delete(e.m, name)
 					delete(e.seen, name)
+					removed = append(removed, name)
 					logx.Infof("[registry] mcp server removed: %s", name)
 				}
 			}
+			fn := e.onRemove
 			e.mu.Unlock()
+			// A2：通知会话层清理被移除 server 的存量上游连接（注销与 lease 到期都走这里）。
+			if fn != nil {
+				for _, name := range removed {
+					fn(name)
+				}
+			}
 			rev = wresp.Header.Revision + 1
 		}
 		// watch 断开：退避后重做快照，避免丢失变更或 watch 已压缩的 revision。

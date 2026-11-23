@@ -229,24 +229,22 @@ func (p *Plane) handleToolsList(w http.ResponseWriter, r *http.Request, req *wir
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(r.Context(), p.ToolsListTimeout)
 			defer cancel()
-			cs, err := sess.upstream(ctx, info, p.Mgr)
+	cs, err := sess.upstream(ctx, info, p.Mgr)
 			if err != nil {
 				logx.Errorf("[mcp] tools/list: connect %s failed: %v", info.Name, err)
 				return // 该 server 本次列表缺席（设计共识 Q5）
 			}
-			var tools []*mcp.Tool
-			cursor := ""
-			for page := 0; page < maxListPages; page++ {
-				res, err := cs.ListTools(ctx, &mcp.ListToolsParams{Cursor: cursor})
-				if err != nil {
-					logx.Errorf("[mcp] tools/list: list %s failed: %v", info.Name, err)
-					return
+			tools, err := listToolsPaged(ctx, cs)
+			if err != nil && !isProtocolError(err) && !isCtxErr(err) {
+				// A1：传输/会话级错误时丢弃旧会话，重建后重试一次。
+				sess.invalidateUpstream(info.Name)
+				if cs2, err2 := sess.upstream(ctx, info, p.Mgr); err2 == nil {
+					tools, err = listToolsPaged(ctx, cs2)
 				}
-				tools = append(tools, res.Tools...)
-				if res.NextCursor == "" {
-					break
-				}
-				cursor = res.NextCursor
+			}
+			if err != nil {
+				logx.Errorf("[mcp] tools/list: list %s failed: %v", info.Name, err)
+				return
 			}
 			results[i] = serverTools{name: info.Name, tools: tools}
 		}(i, info)
@@ -337,21 +335,7 @@ func (p *Plane) handleToolsCall(w http.ResponseWriter, r *http.Request, req *wir
 		}
 	}
 
-	cs, err := sess.upstream(r.Context(), info, p.Mgr)
-	if err != nil {
-		callErr = "connect " + info.Name + ": " + err.Error()
-		writeErr(w, req.ID, errCodeGateway, "connect to mcp server "+info.Name+" failed: "+err.Error(), nil)
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), p.ToolsCallTimeout)
-	defer cancel()
-	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:           toolName,
-		Arguments:      params.Arguments,
-		InputResponses: params.InputResponses,
-		RequestState:   params.RequestState,
-	})
+	res, err := p.callToolHealed(r.Context(), sess, info, toolName, params)
 	if err != nil {
 		callErr = err.Error()
 		// 上游 JSON-RPC error 原样透传（设计共识 Q7）。
@@ -365,6 +349,41 @@ func (p *Plane) handleToolsCall(w http.ResponseWriter, r *http.Request, req *wir
 	}
 	callOK = true
 	writeResult(w, req.ID, res)
+}
+
+// callToolHealed 执行一次 tools/call；传输/会话级错误时丢弃旧上游会话、重建后重试一次（A1）。
+// 上游 JSON-RPC 协议错误与 ctx 取消/超时不触发重建。
+func (p *Plane) callToolHealed(ctx context.Context, sess *agentSession, info registry.ServerInfo, toolName string, params mcp.CallToolParams) (*mcp.CallToolResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, p.ToolsCallTimeout)
+	defer cancel()
+	call := func() (*mcp.CallToolResult, error) {
+		cs, err := sess.upstream(ctx, info, p.Mgr)
+		if err != nil {
+			return nil, err
+		}
+		return cs.CallTool(ctx, &mcp.CallToolParams{
+			Name:           toolName,
+			Arguments:      params.Arguments,
+			InputResponses: params.InputResponses,
+			RequestState:   params.RequestState,
+		})
+	}
+	res, err := call()
+	if err == nil || isProtocolError(err) || isCtxErr(err) {
+		return res, err
+	}
+	logx.Infof("[mcp] upstream session to %s broken (%v), reconnecting once", info.Name, err)
+	sess.invalidateUpstream(info.Name)
+	return call()
+}
+
+func isProtocolError(err error) bool {
+	var we *jsonrpc.Error
+	return errors.As(err, &we)
+}
+
+func isCtxErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // callTarget 生成调用信息的 target：聚合模式保留完整工具名，直连模式标注 server 作用域。

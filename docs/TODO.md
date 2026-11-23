@@ -1,24 +1,24 @@
 # 任务清单（2026-11-23 盘点定稿）
 
 三桶分类，排序原则 **A 正确性 → B 生产化 → C 扩展**。
-当前迭代范围：**A1–A7 + B6 + B8**（把现有功能做扎实；B1/B2 等架构级改动单独迭代）。
+当前迭代范围：~~A1–A7 + B6 + B8~~ **已于 2026-11-23 完成**（含测试与 e2e 验证）。下一迭代候选：B1/B2/B3/B4/B5/B7，启动前先盘问。
 
 ## A 桶：正确性缺陷（本轮做）
 
-- [ ] **A1 上游会话失效自愈**：`tools/call`/`tools/list` 失败时识别上游会话已死（连接错误/会话关闭），丢弃缓存的 `ClientSession` 并重建一次。现状：上游重启后调用永久失败（`MaxRetries:-1`）。验收：上游进程重启后，同一 agent 会话无需重建即可继续调用。
-- [ ] **A2 注销清理存量上游会话**：registry watch DELETE 时通知会话层，关闭所有下游会话中该 server 的上游连接。验收：注销后上游侧无残留会话（上游日志可证），且不影响同会话中其他 server 的调用。
-- [ ] **A3 下游会话 idle 过期**：会话加 idle TTL（默认 30min 可配），后台周期清扫，过期即关闭并回收上游连接。验收：闲置会话在 TTL 后被回收（`/_console/api/sessions` 可见），活跃会话不受影响。
-- [ ] **A4 优雅停机回收会话**：进程收到退出信号时关闭全部下游会话（连带上游），再退出。验收：停机后上游侧会话被正常关闭。
-- [ ] **A5 etcd 启动容错**：`NewEtcd` 初始快照失败时退避重试（带日志），不再 panic。验收：先启动网关、后启动 etcd，网关最终自动进入正常服务。
-- [ ] **A6 简化注册冲突检查**：去掉 O(N) 全量 tools/list fanout（命名空间下全名冲突本就不可能），保留名称唯一 + 新 server 可达性检查。验收：注册耗时不再随注册 server 数线性增长；ADR-0001 相关表述同步更新。
-- [ ] **A7 calls flush 失败可观测**：flush 连续失败时在 `/_console/api/status` 暴露失败计数/最近错误（当前只记日志）。验收：停掉 MySQL 后状态页能看到写入异常，恢复后数据继续写入（已丢部分如实计数）。
+- [x] **A1 上游会话失效自愈**：`tools/call`/`tools/list` 失败时识别上游会话已死（连接错误/会话关闭），丢弃缓存的 `ClientSession` 并重建一次。现状：上游重启后调用永久失败（`MaxRetries:-1`）。验收：上游进程重启后，同一 agent 会话无需重建即可继续调用。
+- [x] **A2 注销清理存量上游会话**：registry watch DELETE 时通知会话层，关闭所有下游会话中该 server 的上游连接。验收：注销后上游侧无残留会话（上游日志可证），且不影响同会话中其他 server 的调用。
+- [x] **A3 下游会话 idle 过期**：会话加 idle TTL（默认 30min 可配），后台周期清扫，过期即关闭并回收上游连接。验收：闲置会话在 TTL 后被回收（`/_console/api/sessions` 可见），活跃会话不受影响。
+- [x] **A4 优雅停机回收会话**：进程收到退出信号时关闭全部下游会话（连带上游），再退出。验收：停机后上游侧会话被正常关闭。
+- [x] **A5 etcd 启动容错**：`NewEtcd` 初始快照失败时退避重试（带日志），不再 panic。验收：先启动网关、后启动 etcd，网关最终自动进入正常服务。
+- [x] **A6 简化注册冲突检查**：去掉 O(N) 全量 tools/list fanout（命名空间下全名冲突本就不可能），保留名称唯一 + 新 server 可达性检查。验收：注册耗时不再随注册 server 数线性增长；ADR-0001 相关表述同步更新。
+- [x] **A7 calls flush 失败可观测**：flush 连续失败时在 `/_console/api/status` 暴露失败计数/最近错误（当前只记日志）。验收：停掉 MySQL 后状态页能看到写入异常，恢复后数据继续写入（已丢部分如实计数）。
 
 ## B 桶：生产化缺口
 
 ### 本轮做（部署化 + 测试）
 
-- [ ] **B6 部署物**：Dockerfile（多阶段：前端构建 + go build + 精简运行时）、Makefile（build/test/frontend/docker）、`.gitignore`（`bin/`、`node_modules/`、`var/` 等；`internal/console/dist` 入库保证 clone 即可 go build）。
-- [ ] **B8 测试补强**：registry/etcd 实现集成测试（Docker etcd 或环境门控）、console API 测试、e2e 冒烟脚本（起依赖 → 注册 → 调用 → 控制台查询 → 摘除验证，一条命令跑完）、基础压测脚本。
+- [x] **B6 部署物**：Dockerfile（多阶段：前端构建 + go build + 精简运行时）、Makefile（build/test/frontend/docker）、`.gitignore`（`bin/`、`node_modules/`、`var/` 等；`internal/console/dist` 入库保证 clone 即可 go build）。
+- [x] **B8 测试补强**：registry/etcd 实现集成测试（Docker etcd 或环境门控）、console API 测试、e2e 冒烟脚本（起依赖 → 注册 → 调用 → 控制台查询 → 摘除验证，一条命令跑完）、基础压测脚本。
 
 ### 后续迭代（架构级，单独设计）
 

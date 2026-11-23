@@ -16,9 +16,9 @@ import (
 // scope 为空表示聚合端点（/mcp）上的会话；非空表示直连端点（/mcp/{server}）上的会话。
 // 上游会话按需惰性建立（设计共识 Q4），网关重启后会话全部失效。
 type agentSession struct {
-	id        string
-	scope     string
-	createdAt time.Time
+	id         string
+	scope      string
+	createdAt  time.Time
 	lastActive time.Time
 
 	mu        sync.Mutex
@@ -45,13 +45,28 @@ func (s *agentSession) upstream(ctx context.Context, info registry.ServerInfo, m
 	return cs, nil
 }
 
+// invalidateUpstream 丢弃并关闭某个上游会话（A1 会话自愈/A2 注销清理）。
+// 下次用到时会惰性重建。
+func (s *agentSession) invalidateUpstream(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cs, ok := s.upstreams[name]; ok {
+		_ = cs.Close()
+		delete(s.upstreams, name)
+	}
+}
+
+func (s *agentSession) idleFor(now time.Time) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return now.Sub(s.lastActive)
+}
+
 func (s *agentSession) close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for name, cs := range s.upstreams {
-		if err := cs.Close(); err != nil {
-			_ = err // 关闭失败不影响其余会话回收
-		}
+		_ = cs.Close()
 		delete(s.upstreams, name)
 	}
 }
@@ -104,6 +119,53 @@ func (st *SessionStore) Delete(id string) bool {
 		s.close()
 	}
 	return ok
+}
+
+// CloseUpstream 关闭所有下游会话中指向某 server 的上游连接（A2：注销/摘除时调用）。
+func (st *SessionStore) CloseUpstream(name string) {
+	st.mu.RLock()
+	sessions := make([]*agentSession, 0, len(st.m))
+	for _, s := range st.m {
+		sessions = append(sessions, s)
+	}
+	st.mu.RUnlock()
+	for _, s := range sessions {
+		s.invalidateUpstream(name)
+	}
+}
+
+// StartSweeper 周期清扫 idle 超时的下游会话（A3），过期即关闭并回收上游连接。
+func (st *SessionStore) StartSweeper(ttl, interval time.Duration) {
+	go func() {
+		for now := range time.Tick(interval) {
+			var expired []*agentSession
+			st.mu.Lock()
+			for id, s := range st.m {
+				if s.idleFor(now) > ttl {
+					expired = append(expired, s)
+					delete(st.m, id)
+				}
+			}
+			st.mu.Unlock()
+			for _, s := range expired {
+				s.close()
+			}
+		}
+	}()
+}
+
+// CloseAll 关闭全部下游会话（A4：优雅停机时调用）。
+func (st *SessionStore) CloseAll() {
+	st.mu.Lock()
+	sessions := make([]*agentSession, 0, len(st.m))
+	for _, s := range st.m {
+		sessions = append(sessions, s)
+	}
+	st.m = make(map[string]*agentSession)
+	st.mu.Unlock()
+	for _, s := range sessions {
+		s.close()
+	}
 }
 
 // SessionView 是控制台会话列表的只读视图。

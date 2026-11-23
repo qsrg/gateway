@@ -47,7 +47,7 @@ func (m *UpstreamManager) Connect(ctx context.Context, info registry.ServerInfo)
 	return cl.Connect(ctx, tr, nil)
 }
 
-// ListAllTools 用临时会话拉取某上游的全部工具（跟随分页），用于注册时冲突检查。
+// ListAllTools 用临时会话拉取某上游的全部工具（跟随分页），用于注册时可达性检查。
 func (m *UpstreamManager) ListAllTools(ctx context.Context, info registry.ServerInfo, timeout time.Duration) ([]*mcp.Tool, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -56,6 +56,11 @@ func (m *UpstreamManager) ListAllTools(ctx context.Context, info registry.Server
 		return nil, err
 	}
 	defer cs.Close()
+	return listToolsPaged(ctx, cs)
+}
+
+// listToolsPaged 跟随分页拉取一个上游会话的全部工具。
+func listToolsPaged(ctx context.Context, cs *mcp.ClientSession) ([]*mcp.Tool, error) {
 	var tools []*mcp.Tool
 	cursor := ""
 	for page := 0; page < maxListPages; page++ {

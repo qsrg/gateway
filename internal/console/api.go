@@ -46,14 +46,17 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 
 // HandleStatus GET /_console/api/status
 func (a *API) HandleStatus(w http.ResponseWriter, r *http.Request) {
+	flushFailures, lastFlushErr := a.Store.FlushHealth()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"instance":     a.Instance,
-		"version":      a.Version,
-		"startedAt":    a.StartedAt,
-		"uptimeSec":    int(time.Since(a.StartedAt).Seconds()),
-		"servers":      len(a.Reg.Snapshot()),
-		"sessions":     len(a.Sessions.List()),
-		"droppedCalls": a.Store.DroppedCalls(),
+		"instance":      a.Instance,
+		"version":       a.Version,
+		"startedAt":     a.StartedAt,
+		"uptimeSec":     int(time.Since(a.StartedAt).Seconds()),
+		"servers":       len(a.Reg.Snapshot()),
+		"sessions":      len(a.Sessions.List()),
+		"droppedCalls":  a.Store.DroppedCalls(),
+		"flushFailures": flushFailures,
+		"lastFlushError": lastFlushErr,
 	})
 }
 

@@ -11,11 +11,13 @@ import (
 // batcher 是调用信息的异步批量写入器：channel 缓冲 + 定时/定量 flush。
 // channel 满时丢弃新记录并计数（ADR-0003：存储不得拖垮转发热路径）。
 type batcher struct {
-	ch      chan CallRecord
-	flush   func([]CallRecord) error
-	dropped atomic.Int64
-	done    chan struct{}
-	stopped atomic.Bool
+	ch           chan CallRecord
+	flush        func([]CallRecord) error
+	dropped      atomic.Int64
+	flushFailures atomic.Int64
+	lastFlushErr atomic.Value // string
+	done         chan struct{}
+	stopped      atomic.Bool
 }
 
 func newBatcher(flush func([]CallRecord) error, capacity int) *batcher {
@@ -77,6 +79,9 @@ func (b *batcher) loop() {
 
 func (b *batcher) doFlush(batch []CallRecord) {
 	if err := b.flush(batch); err != nil {
+		// A7：flush 失败可观测（计数 + 最近错误），供控制台状态页展示。
+		b.flushFailures.Add(1)
+		b.lastFlushErr.Store(err.Error())
 		logx.Errorf("[obs] flush %d calls failed: %v", len(batch), err)
 	}
 }

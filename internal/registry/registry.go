@@ -41,13 +41,16 @@ type Registry interface {
 	Exists(name string) bool
 	// LastSeen 返回最近一次观察到该 server 注册刷新（PUT 事件/注册/心跳）的时间。
 	LastSeen(name string) (time.Time, bool)
+	// SetOnRemove 注册 server 被移除（注销或 lease 到期）时的回调（A2：用于清理存量上游会话）。
+	SetOnRemove(fn func(name string))
 }
 
 // Memory 是内存实现，用于测试。
 type Memory struct {
-	mu   sync.RWMutex
-	m    map[string]ServerInfo
-	seen map[string]time.Time
+	mu       sync.RWMutex
+	m        map[string]ServerInfo
+	seen     map[string]time.Time
+	onRemove func(name string)
 }
 
 func NewMemory() *Memory {
@@ -64,9 +67,13 @@ func (m *Memory) Register(_ context.Context, info ServerInfo) error {
 
 func (m *Memory) Deregister(_ context.Context, name string) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	delete(m.m, name)
 	delete(m.seen, name)
+	fn := m.onRemove
+	m.mu.Unlock()
+	if fn != nil {
+		fn(name)
+	}
 	return nil
 }
 
@@ -92,4 +99,10 @@ func (m *Memory) LastSeen(name string) (time.Time, bool) {
 	defer m.mu.RUnlock()
 	t, ok := m.seen[name]
 	return t, ok
+}
+
+func (m *Memory) SetOnRemove(fn func(name string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onRemove = fn
 }

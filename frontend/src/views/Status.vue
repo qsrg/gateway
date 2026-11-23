@@ -17,6 +17,12 @@
         <el-descriptions-item label="丢弃的调用记录数">
           <el-tag :type="s.droppedCalls > 0 ? 'danger' : 'success'" size="small">{{ s.droppedCalls }}</el-tag>
         </el-descriptions-item>
+        <el-descriptions-item label="MySQL 写入失败次数">
+          <el-tag :type="s.flushFailures > 0 ? 'danger' : 'success'" size="small">{{ s.flushFailures }}</el-tag>
+        </el-descriptions-item>
+        <el-descriptions-item v-if="s.lastFlushError" label="最近写入错误" :span="2">
+          <el-text type="danger" size="small">{{ s.lastFlushError }}</el-text>
+        </el-descriptions-item>
       </el-descriptions>
       <el-alert v-else type="info" :closable="false" title="加载中…" />
     </el-card>

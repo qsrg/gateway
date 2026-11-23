@@ -115,6 +115,11 @@ func (m *MySQL) Audit(rec AuditRecord) error {
 
 func (m *MySQL) DroppedCalls() int64 { return m.batcher.dropped.Load() }
 
+func (m *MySQL) FlushHealth() (int64, string) {
+	last, _ := m.batcher.lastFlushErr.Load().(string)
+	return m.batcher.flushFailures.Load(), last
+}
+
 func (m *MySQL) QueryCalls(q Query) (Page[CallRecord], error) {
 	normalizePage(&q)
 	where, args := buildWhere(q, true)

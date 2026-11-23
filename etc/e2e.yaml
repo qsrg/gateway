@@ -1,0 +1,28 @@
+name: gateway-e2e
+host: 0.0.0.0
+port: 18080
+
+etcd:
+  endpoints:
+    - 127.0.0.1:2379
+  prefix: /mcp-gateway-e2e/servers
+
+registerToken: e2e-token
+leaseTTL: 4
+routesFile: routes.e2e.yaml
+sessionIdleMin: 30
+
+timeouts:
+  connectSec: 5
+  toolsListMs: 3000
+  toolsCallSec: 30
+  apiProxySec: 15
+
+maxBodyMB: 4
+
+mysqlDSN: root:gateway-dev@tcp(127.0.0.1:3306)/gateway_test?charset=utf8mb4&parseTime=true&loc=Local
+retentionDays: 7
+
+log:
+  mode: file
+  path: var/log-e2e

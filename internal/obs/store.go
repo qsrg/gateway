@@ -59,6 +59,8 @@ type Store interface {
 	QueryCalls(q Query) (Page[CallRecord], error)
 	QueryAudits(q Query) (Page[AuditRecord], error)
 	DroppedCalls() int64
+	// FlushHealth 返回异步写入失败次数与最近一次错误（A7）。
+	FlushHealth() (failures int64, lastError string)
 	Close() error
 }
 
@@ -68,6 +70,7 @@ type Nop struct{}
 func (Nop) RecordCall(CallRecord)        {}
 func (Nop) Audit(AuditRecord) error      { return nil }
 func (Nop) DroppedCalls() int64          { return 0 }
+func (Nop) FlushHealth() (int64, string) { return 0, "" }
 func (Nop) Close() error                 { return nil }
 func (Nop) QueryCalls(Query) (Page[CallRecord], error) {
 	return Page[CallRecord]{}, ErrNoStorage

@@ -92,7 +92,8 @@ func fail(status int, msg string) (int, map[string]any) {
 }
 
 // DoRegister 执行注册（无鉴权检查，两个入口共用）。
-// 409 的两种情况：同名已注册；工具全名冲突（后注册者被拒绝，设计共识 Q6）。
+// 校验：名称唯一（同名 409）；新 server 可达且能完成 MCP 握手（502）。
+// A6：不再做全量工具冲突 fanout——命名空间下不同 server 名的工具全名天然不冲突。
 func (a *Admin) DoRegister(ctx context.Context, sourceIP string, info registry.ServerInfo) (int, map[string]any) {
 	if err := validateInfo(info); err != nil {
 		return fail(http.StatusBadRequest, err.Error())
@@ -101,20 +102,9 @@ func (a *Admin) DoRegister(ctx context.Context, sourceIP string, info registry.S
 		return fail(http.StatusConflict, "mcp server already registered: "+info.Name)
 	}
 
-	// 工具冲突检查：新 server 必须可达（502），已注册 server 不可达则跳过其检查。
-	newTools, err := a.Mgr.ListAllTools(ctx, info, a.ProbeTimeout)
-	if err != nil {
+	if _, err := a.Mgr.ListAllTools(ctx, info, a.ProbeTimeout); err != nil {
 		a.audit("register", sourceIP, info.Name, info.URL, false, err)
 		return fail(http.StatusBadGateway, "cannot reach mcp server "+info.Name+": "+err.Error())
-	}
-	existing := a.existingToolNames(ctx)
-	for _, t := range newTools {
-		full := info.Name + nsSep + t.Name
-		if existing[full] {
-			err := fmt.Errorf("tool name conflict: %s", full)
-			a.audit("register", sourceIP, info.Name, info.URL, false, err)
-			return fail(http.StatusConflict, err.Error()+" (newly registered server is rejected)")
-		}
 	}
 
 	if err := a.Reg.Register(ctx, info); err != nil {
@@ -124,22 +114,6 @@ func (a *Admin) DoRegister(ctx context.Context, sourceIP string, info registry.S
 	logx.Infof("[admin] mcp server registered: %s -> %s", info.Name, info.URL)
 	a.audit("register", sourceIP, info.Name, info.URL, true, nil)
 	return http.StatusCreated, map[string]any{"ok": true, "name": info.Name}
-}
-
-// existingToolNames 拉取所有已注册 server 的工具全名集合；失败的 server 跳过。
-func (a *Admin) existingToolNames(ctx context.Context) map[string]bool {
-	out := make(map[string]bool)
-	for name, info := range a.Reg.Snapshot() {
-		tools, err := a.Mgr.ListAllTools(ctx, info, a.ProbeTimeout)
-		if err != nil {
-			logx.Errorf("[admin] conflict check: cannot list tools of %s: %v", name, err)
-			continue
-		}
-		for _, t := range tools {
-			out[name+nsSep+t.Name] = true
-		}
-	}
-	return out
 }
 
 // DoDeregister 执行注销（无鉴权检查，两个入口共用）。

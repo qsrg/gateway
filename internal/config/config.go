@@ -24,6 +24,7 @@ type Config struct {
 	MaxBodyMB     int        `json:"maxBodyMB"`
 	MySQLDSN      string     `json:"mysqlDSN,optional"`
 	RetentionDays int        `json:"retentionDays,optional"`
+	SessionIdleMin int       `json:"sessionIdleMin,optional"`
 }
 
 // SetDefaults 填充 MVP 定案的默认参数（见设计共识）。
@@ -54,5 +55,8 @@ func (c *Config) SetDefaults() {
 	}
 	if c.RetentionDays <= 0 {
 		c.RetentionDays = 7
+	}
+	if c.SessionIdleMin <= 0 {
+		c.SessionIdleMin = 30
 	}
 }

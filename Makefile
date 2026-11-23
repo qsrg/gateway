@@ -1,0 +1,23 @@
+.PHONY: build frontend test run e2e bench docker
+
+build: frontend
+	go build -o bin/gateway .
+	go build -o bin/demo-upstream ./cmd/demo-upstream
+
+frontend:
+	cd frontend && npm install && npm run build
+
+test:
+	go test ./...
+
+run: build
+	./bin/gateway -f etc/gateway.yaml
+
+e2e:
+	bash scripts/e2e.sh
+
+bench:
+	bash scripts/bench.sh
+
+docker:
+	docker build -t gateway:latest .

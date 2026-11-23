@@ -73,6 +73,12 @@ func main() {
 	)
 	plane.Obs = store
 	plane.Instance = instance
+	// A2：server 注销/摘除时清理存量上游会话。
+	reg.SetOnRemove(plane.Store.CloseUpstream)
+	// A3：下游会话 idle 过期清扫（默认 30min）。
+	plane.Store.StartSweeper(time.Duration(c.SessionIdleMin)*time.Minute, time.Minute)
+	// A4：优雅停机时回收全部会话。
+	defer plane.Store.CloseAll()
 
 	admin := mcpplane.NewAdmin(reg, mgr, c.RegisterToken, 5*time.Second)
 	admin.Obs = store

@@ -94,8 +94,15 @@ cmd/demo-upstream/          冒烟用演示 MCP Server
 ## 测试
 
 ```bash
-go test ./...   # 单测：内存注册表 + httptest 假上游（真实 Streamable HTTP）
+go test ./...          # 单测（默认跳过外部依赖集成测试）
+make test              # 同上
+make e2e               # 端到端冒烟（需本机 etcd :2379 + MySQL :3306/gateway_test）
+make bench             # 基础压测（对 :8080 的网关发 tools/call）
 ```
+
+集成测试门控：`OBS_TEST_DSN`（MySQL）、`ETCD_TEST_ENDPOINTS`（etcd）环境变量设置后自动纳入。
+
+`make build` 串起前端构建 + go build；`make docker` 构建镜像。任务清单与后续迭代见 [docs/TODO.md](docs/TODO.md)。
 
 冒烟（真实 etcd）已验证：注册/心跳/注销、lease 到期自动摘除、双实例 watch 共享视图、聚合与直连端点、跨 server 工具调用、会话作用域隔离、GET 405、常规 API 前缀路由与去前缀。
 
