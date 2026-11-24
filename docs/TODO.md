@@ -15,6 +15,11 @@
 
 ## B 桶：生产化缺口
 
+### 已知小项（缓办）
+
+- [ ] **invalidateUpstream 比较后删除（compare-and-delete）**：旧 cs 的并发失败可能误删后续新建的健康 cs（评审搁置项，基线遗留语义）。修法：invalidate 时校验 map 中指针与失败时持有的一致再删除。
+- [ ] 新增回归测试的验收步骤固化为「必须在旧实现上失败」（评审建议，已在 readTail/生命周期测试上执行）。
+
 ### 本轮做（部署化 + 测试）
 
 - [x] **B6 部署物**：Dockerfile（多阶段：前端构建 + go build + 精简运行时）、Makefile（build/test/frontend/docker）、`.gitignore`（`bin/`、`node_modules/`、`var/` 等；`internal/console/dist` 入库保证 clone 即可 go build）。

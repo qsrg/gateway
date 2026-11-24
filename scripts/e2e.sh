@@ -58,6 +58,8 @@ DNAMES=$(curl -s -X POST "$GW/mcp/demo1" -H 'Content-Type: application/json' -H 
 [ "$DNAMES" = "add,echo" ] || fail "direct tools/list = $DNAMES"
 
 step "常规 API 面：前缀路由 + 去前缀"
+# 记录请求前的 api 调用总数，之后用「总数增加」断言本次请求真正入库（不受历史数据影响）。
+api_before=$(curl -sf "$GW/_console/api/calls?plane=api" | python3 -c 'import json,sys; print(json.load(sys.stdin)["total"])')
 code=$(curl -s -o /dev/null -w '%{http_code}' "$GW/api/demo/")
 # stripPrefix 失效时上游会收到 /api/demo/ 路径并返回 404，200 即证明去前缀正确。
 [ "$code" = "200" ] || fail "api proxy /api/demo/: HTTP $code"
@@ -67,9 +69,20 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "$GW/no/such/route")
 step "控制台：状态/会话/调用信息/审计"
 curl -sf "$GW/_console/api/status" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["servers"]==2, d' || fail "console status"
 curl -sf "$GW/_console/api/sessions" | python3 -c 'import json,sys; assert len(json.load(sys.stdin))>=2' || fail "console sessions"
-sleep 2 # 等 calls 批量落库
-curl -sf "$GW/_console/api/calls?plane=mcp" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["total"]>=1, d' || fail "console calls"
-curl -sf "$GW/_console/api/calls?plane=api" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["total"]>=1, d' || fail "console calls (api plane)"
+
+# calls 异步批量落库：条件轮询替代固定 sleep（评审 Minor #4）。
+wait_calls() { # $1=plane $2=期望最小 total
+  local plane=$1 want=$2 total
+  for _ in $(seq 1 20); do
+    total=$(curl -sf "$GW/_console/api/calls?plane=$plane" | python3 -c 'import json,sys; print(json.load(sys.stdin)["total"])' 2>/dev/null || echo 0)
+    [ "$total" -ge "$want" ] && return 0
+    sleep 0.5
+  done
+  echo "calls plane=$plane total=$total, want >= $want" >&2
+  return 1
+}
+wait_calls mcp 1 || fail "console calls (mcp)"
+wait_calls api "$((api_before+1))" || fail "console calls (api)：本次 API 请求未入库"
 curl -sf "$GW/_console/api/audits?action=register" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["total"]>=2, d' || fail "console audits"
 
 step "lease 到期自动摘除（demo1 无心跳，demo2 心跳保活，TTL=4s）"

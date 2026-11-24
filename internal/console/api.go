@@ -281,11 +281,17 @@ func readTail(path string, n int64) (string, error) {
 	}
 	content := string(buf)
 	if offset > 0 {
-		// 评审 #9：从文件中部读取时丢弃不完整的起始行。
-		if idx := strings.IndexByte(content, '\n'); idx >= 0 {
-			content = content[idx+1:]
-		} else {
-			content = ""
+		// 评审 #9/#3：offset 恰好在行首（前一字节是换行）时首行完整，保留；
+		// 否则丢弃从文件中部切入的残缺首行。
+		var prev [1]byte
+		_, prevErr := f.ReadAt(prev[:], offset-1)
+		atLineStart := prevErr == nil && prev[0] == '\n'
+		if !atLineStart {
+			if idx := strings.IndexByte(content, '\n'); idx >= 0 {
+				content = content[idx+1:]
+			} else {
+				content = ""
+			}
 		}
 	}
 	return content, nil

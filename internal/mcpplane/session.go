@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"sync"
 	"time"
 
@@ -11,6 +12,18 @@ import (
 
 	"gateway/internal/registry"
 )
+
+// 生命周期错误：会话已关闭或建连被清理动作作废。
+// withUpstream 对这两类错误不重试（不与清理动作对抗）。
+var (
+	errSessionClosed       = errors.New("mcp session closed")
+	errUpstreamInvalidated = errors.New("upstream connect invalidated by cleanup")
+)
+
+// isLifecycleErr 会话关闭/建连被清理作废的错误：不应触发自愈重连。
+func isLifecycleErr(err error) bool {
+	return errors.Is(err, errSessionClosed) || errors.Is(err, errUpstreamInvalidated)
+}
 
 // agentSession 是一个下游（Agent）会话。
 // scope 为空表示聚合端点（/mcp）上的会话；非空表示直连端点（/mcp/{server}）上的会话。
@@ -24,15 +37,19 @@ type agentSession struct {
 	mu         sync.Mutex
 	upstreams  map[string]*mcp.ClientSession
 	connecting map[string]*connectCall
-	inFlight   int // 在途请求数（A3/评审#6：清扫时跳过有在途请求的会话）
+	gens       map[string]uint64 // 每个 server 的失效代际：invalidate 时递增，使进行中的握手作废
+	closed     bool              // 会话已关闭（Delete/CloseAll/close）：不再接受任何新建连发布
+	inFlight   int               // 在途请求数（A3/评审#6：清扫时跳过有在途请求的会话）
 }
 
 // connectCall 是 single-flight 建连占位：同一（会话, server）同时只有一个建连进行，
 // 等待者不持锁、不重复建连，直接共享结果。
+// gen 记录发起时的失效代际；握手完成时代际已变化或会话已关闭，则结果不得发布。
 type connectCall struct {
 	done chan struct{}
 	cs   *mcp.ClientSession
 	err  error
+	gen  uint64
 }
 
 func (s *agentSession) touch() {
@@ -43,8 +60,13 @@ func (s *agentSession) touch() {
 
 // upstream 获取或建立上游会话。建连与关闭都在锁外执行：
 // 锁只保护 map 读写，避免死 server 的慢握手阻塞同会话其他 server 的调用（评审 #1）。
+// 握手完成时若会话已关闭或该 server 已被清理（代际变化），新建连接直接关闭、不发布（评审 Critical）。
 func (s *agentSession) upstream(ctx context.Context, info registry.ServerInfo, mgr *UpstreamManager) (*mcp.ClientSession, error) {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, errSessionClosed
+	}
 	if cs, ok := s.upstreams[info.Name]; ok {
 		s.mu.Unlock()
 		return cs, nil
@@ -58,27 +80,56 @@ func (s *agentSession) upstream(ctx context.Context, info registry.ServerInfo, m
 			return nil, ctx.Err()
 		}
 	}
-	call := &connectCall{done: make(chan struct{})}
+	if s.gens == nil {
+		s.gens = make(map[string]uint64)
+	}
+	call := &connectCall{done: make(chan struct{}), gen: s.gens[info.Name]}
+	if s.connecting == nil {
+		s.connecting = make(map[string]*connectCall)
+	}
 	s.connecting[info.Name] = call
 	s.mu.Unlock()
 
 	cs, err := mgr.Connect(ctx, info)
 
 	s.mu.Lock()
+	stale := s.closed || s.gens[info.Name] != call.gen
+	if stale && err == nil {
+		// 清理发生在握手期间：作废本次结果，防止复活已清理的上游会话。
+		if s.closed {
+			err = errSessionClosed
+		} else {
+			err = errUpstreamInvalidated
+		}
+	}
 	call.cs, call.err = cs, err
-	if err == nil {
+	if stale {
+		call.cs = nil
+	} else if err == nil {
 		s.upstreams[info.Name] = cs
 	}
 	delete(s.connecting, info.Name)
 	close(call.done)
 	s.mu.Unlock()
+
+	if stale && cs != nil {
+		_ = cs.Close() // 锁外关闭不得发布的新建连接
+	}
+	if stale {
+		return nil, err
+	}
 	return cs, err
 }
 
 // invalidateUpstream 丢弃并关闭某个上游会话（A1 会话自愈/A2 注销清理）。
-// 下次用到时会惰性重建。Close 在锁外执行（可能阻塞网络）。
+// 同时递增代际，使该 server 进行中的握手在完成后被丢弃（评审 Critical）。
+// 下次用到时会以新代际重建。Close 在锁外执行（可能阻塞网络）。
 func (s *agentSession) invalidateUpstream(name string) {
 	s.mu.Lock()
+	if s.gens == nil {
+		s.gens = make(map[string]uint64)
+	}
+	s.gens[name]++
 	cs, ok := s.upstreams[name]
 	if ok {
 		delete(s.upstreams, name)
@@ -119,6 +170,7 @@ func (s *agentSession) idleFor(now time.Time) time.Duration {
 
 func (s *agentSession) close() {
 	s.mu.Lock()
+	s.closed = true // 之后任何进行中的握手都不得再发布（评审 Critical）
 	sessions := make([]*mcp.ClientSession, 0, len(s.upstreams))
 	for name, cs := range s.upstreams {
 		sessions = append(sessions, cs)
@@ -151,6 +203,7 @@ func (st *SessionStore) Create(scope string) *agentSession {
 		lastActive: now,
 		upstreams:  make(map[string]*mcp.ClientSession),
 		connecting: make(map[string]*connectCall),
+		gens:       make(map[string]uint64),
 	}
 	st.mu.Lock()
 	st.m[s.id] = s

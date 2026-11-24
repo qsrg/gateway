@@ -378,7 +378,7 @@ func (p *Plane) withUpstream(ctx context.Context, sess *agentSession, info regis
 		return fn(cs)
 	}
 	err := run()
-	if err == nil || isProtocolError(err) || isCtxErr(err) {
+	if err == nil || isProtocolError(err) || isCtxErr(err) || isLifecycleErr(err) {
 		return err
 	}
 	logx.Infof("[mcp] upstream session to %s broken (%v), reconnecting once", info.Name, err)
