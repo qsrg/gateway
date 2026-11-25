@@ -16,15 +16,18 @@ type Timeouts struct {
 
 type Config struct {
 	rest.RestConf
-	Etcd           EtcdConfig `json:"etcd"`
-	RegisterToken  string     `json:"registerToken"`
-	LeaseTTL       int        `json:"leaseTTL"`
-	RoutesFile     string     `json:"routesFile"`
-	Timeouts       Timeouts   `json:"timeouts"`
-	MaxBodyMB      int        `json:"maxBodyMB"`
-	MySQLDSN       string     `json:"mysqlDSN,optional"`
-	RetentionDays  int        `json:"retentionDays,optional"`
-	SessionIdleMin int        `json:"sessionIdleMin,optional"`
+	Etcd              EtcdConfig `json:"etcd"`
+	RegisterToken     string     `json:"registerToken"`
+	LeaseTTL          int        `json:"leaseTTL"`
+	RoutesFile        string     `json:"routesFile"`
+	Timeouts          Timeouts   `json:"timeouts"`
+	MaxBodyMB         int        `json:"maxBodyMB"`
+	MySQLDSN          string     `json:"mysqlDSN,optional"`
+	RetentionDays     int        `json:"retentionDays,optional"`
+	SessionIdleMin    int        `json:"sessionIdleMin,optional"`
+	APIRoutePrefix    string     `json:"apiRoutePrefix,optional"`
+	APIRegistryPrefix string     `json:"apiRegistryPrefix,optional"`
+	APIUpstreamScheme string     `json:"apiUpstreamScheme,optional"`
 }
 
 // SetDefaults 填充 MVP 定案的默认参数（见设计共识）。
@@ -58,5 +61,14 @@ func (c *Config) SetDefaults() {
 	}
 	if c.SessionIdleMin <= 0 {
 		c.SessionIdleMin = 30
+	}
+	if c.APIRoutePrefix == "" {
+		c.APIRoutePrefix = "/api"
+	}
+	if c.APIRegistryPrefix == "" {
+		c.APIRegistryPrefix = "/api-services"
+	}
+	if c.APIUpstreamScheme == "" {
+		c.APIUpstreamScheme = "http"
 	}
 }

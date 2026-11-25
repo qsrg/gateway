@@ -51,11 +51,12 @@ func TestProxyPrefixAndStrip(t *testing.T) {
 		t.Fatalf("body = %s, want %s", rec.Body, want)
 	}
 
-	// 段边界：/api/demo2 不匹配 /api/demo 前缀 → 404
+	// 段边界：/api/demo2 不匹配静态 /api/demo，而进入自动发现路由；
+	// demo2 无注册实例，因此 503（ADR-0004）。
 	rec = httptest.NewRecorder()
 	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://gw/api/demo2/hello", nil))
-	if rec.Code != 404 {
-		t.Fatalf("segment boundary: code %d, want 404", rec.Code)
+	if rec.Code != 503 {
+		t.Fatalf("segment boundary/auto route: code %d, want 503", rec.Code)
 	}
 
 	// 精确命中前缀本身

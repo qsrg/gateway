@@ -36,6 +36,12 @@
         <el-table-column label="耗时" width="90">
           <template #default="{ row }">{{ row.DurationMS }}ms</template>
         </el-table-column>
+        <el-table-column label="尝试" width="70">
+          <template #default="{ row }">
+            <el-tag v-if="row.Attempts > 1" type="warning" size="small">{{ row.Attempts }}</el-tag>
+            <span v-else>{{ row.Attempts || '—' }}</span>
+          </template>
+        </el-table-column>
         <el-table-column label="结果" width="80">
           <template #default="{ row }">
             <el-tag :type="row.OK ? 'success' : 'danger'" size="small">{{ row.OK ? '成功' : '失败' }}</el-tag>

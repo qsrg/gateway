@@ -24,6 +24,11 @@ timeouts:
 
 maxBodyMB: 4
 
+# 常规 API 自动发现路由与注册协议（ADR-0004）
+apiRoutePrefix: /api
+apiRegistryPrefix: /api-services
+apiUpstreamScheme: http
+
 # 观测存储（调用信息 + 审计）；留空则禁用（控制台相关查询返回 503）
 mysqlDSN: root:gateway-dev@tcp(127.0.0.1:3306)/gateway?charset=utf8mb4&parseTime=true&loc=Local
 retentionDays: 7

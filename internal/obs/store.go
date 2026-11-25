@@ -17,6 +17,7 @@ type CallRecord struct {
 	DurationMS int64
 	OK         bool
 	Error      string
+	Attempts   int // 转发尝试次数；0 表示未选择到实例，1 表示未重试
 }
 
 // AuditRecord 是一条管理操作审计。

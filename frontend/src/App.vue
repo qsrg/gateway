@@ -36,6 +36,7 @@ const menu = [
   { path: '/status', title: '实例状态' },
   { path: '/servers', title: 'MCP 注册表' },
   { path: '/routes', title: '路由表' },
+  { path: '/api-services', title: 'API 服务' },
   { path: '/sessions', title: '会话' },
   { path: '/calls', title: '调用信息' },
   { path: '/audits', title: '审计' },

@@ -11,8 +11,9 @@
           <el-tag :type="row.stripPrefix ? 'success' : 'info'" size="small">{{ row.stripPrefix ? '是' : '否' }}</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="上游（轮询）">
+      <el-table-column label="上游（服务发现或静态轮询）">
         <template #default="{ row }">
+          <el-tag v-if="row.service" size="small" type="success">服务：{{ row.service }}</el-tag>
           <div v-for="u in row.upstreams" :key="u">{{ u }}</div>
         </template>
       </el-table-column>

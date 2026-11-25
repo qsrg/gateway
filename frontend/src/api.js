@@ -27,6 +27,7 @@ export const api = {
   sessions: () => request('/sessions'),
   kickSession: (id) => request(`/sessions/${id}`, { method: 'DELETE' }),
   routes: () => request('/routes'),
+  apiServices: () => request('/api-services'),
   calls: (params) => request('/calls?' + new URLSearchParams(clean(params))),
   audits: (params) => request('/audits?' + new URLSearchParams(clean(params))),
   logs: (params) => request('/logs?' + new URLSearchParams(clean(params))),

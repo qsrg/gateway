@@ -11,6 +11,9 @@ registerToken: e2e-token
 leaseTTL: 4
 routesFile: routes.e2e.yaml
 sessionIdleMin: 30
+apiRoutePrefix: /api
+apiRegistryPrefix: /api-services-e2e
+apiUpstreamScheme: http
 
 timeouts:
   connectSec: 5

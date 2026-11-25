@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 
 	"gateway/internal/apiplane"
+	"gateway/internal/discovery"
 	"gateway/internal/mcpplane"
 	"gateway/internal/obs"
 	"gateway/internal/registry"
@@ -28,6 +30,7 @@ type API struct {
 	Sessions  *mcpplane.SessionStore
 	Store     obs.Store
 	APIPlane  *apiplane.Plane
+	Discovery *discovery.Registry
 	Instance  string
 	Version   string
 	StartedAt time.Time
@@ -47,6 +50,10 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 // HandleStatus GET /_console/api/status
 func (a *API) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	flushFailures, lastFlushErr := a.Store.FlushHealth()
+	apiServices := 0
+	if a.Discovery != nil {
+		apiServices = len(a.Discovery.Services())
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"instance":       a.Instance,
 		"version":        a.Version,
@@ -54,6 +61,7 @@ func (a *API) HandleStatus(w http.ResponseWriter, r *http.Request) {
 		"uptimeSec":      int(time.Since(a.StartedAt).Seconds()),
 		"servers":        len(a.Reg.Snapshot()),
 		"sessions":       len(a.Sessions.List()),
+		"apiServices":    apiServices,
 		"droppedCalls":   a.Store.DroppedCalls(),
 		"flushFailures":  flushFailures,
 		"lastFlushError": lastFlushErr,
@@ -156,6 +164,55 @@ func (a *API) HandleKickSession(w http.ResponseWriter, r *http.Request, id strin
 // HandleRoutes GET /_console/api/routes
 func (a *API) HandleRoutes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, a.APIPlane.Status())
+}
+
+type apiServiceView struct {
+	ID        string               `json:"id"`
+	Instances []discovery.Instance `json:"instances"`
+	Routes    []string             `json:"routes"`
+}
+
+// HandleAPIServices GET /_console/api/api-services
+// 展示所有注册服务，并补充显式路由引用；被显式路由引用但已无实例的服务也保留显示。
+func (a *API) HandleAPIServices(w http.ResponseWriter, r *http.Request) {
+	byID := make(map[string]apiServiceView)
+	if a.Discovery != nil {
+		for _, svc := range a.Discovery.Services() {
+			byID[svc.ID] = apiServiceView{ID: svc.ID, Instances: svc.Instances, Routes: []string{}}
+		}
+	}
+	status := a.APIPlane.Status()
+	for _, rule := range status.Routes {
+		if rule.Service == "" {
+			continue
+		}
+		view, ok := byID[rule.Service]
+		if !ok {
+			view = apiServiceView{ID: rule.Service, Instances: []discovery.Instance{}, Routes: []string{}}
+		}
+		view.Routes = append(view.Routes, rule.Prefix)
+		byID[rule.Service] = view
+	}
+	for id, view := range byID {
+		autoPrefix := status.AutoPrefix + "/" + id
+		overridden := false
+		for _, route := range view.Routes {
+			if route == autoPrefix {
+				overridden = true
+				break
+			}
+		}
+		if !overridden {
+			view.Routes = append(view.Routes, autoPrefix+"/**（自动）")
+		}
+		byID[id] = view
+	}
+	out := make([]apiServiceView, 0, len(byID))
+	for _, view := range byID {
+		out = append(out, view)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	writeJSON(w, http.StatusOK, out)
 }
 
 // parseQuery 从 URL query 解析分页/过滤参数。

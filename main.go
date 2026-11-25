@@ -17,12 +17,13 @@ import (
 	"gateway/internal/apiplane"
 	"gateway/internal/config"
 	"gateway/internal/console"
+	"gateway/internal/discovery"
 	"gateway/internal/mcpplane"
 	"gateway/internal/obs"
 	"gateway/internal/registry"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 var configFile = flag.String("f", "etc/gateway.yaml", "the config file")
 
@@ -32,6 +33,9 @@ func main() {
 	var c config.Config
 	conf.MustLoad(*configFile, &c)
 	c.SetDefaults()
+	if c.APIUpstreamScheme != "http" && c.APIUpstreamScheme != "https" {
+		panic(fmt.Errorf("apiUpstreamScheme must be http or https, got %q", c.APIUpstreamScheme))
+	}
 
 	instance := fmt.Sprintf("%s:%d", hostname(), c.Port)
 
@@ -61,6 +65,10 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
+	// 常规 API 服务发现：独立前缀，微服务直写 etcd（ADR-0004）。
+	discoveryCtx, cancelDiscovery := context.WithTimeout(ctx, 5*time.Second)
+	apiDiscovery := discovery.NewEtcd(discoveryCtx, etcdCli, c.APIRegistryPrefix)
+	cancelDiscovery()
 
 	mgr := &mcpplane.UpstreamManager{
 		ConnectTimeout: time.Duration(c.Timeouts.ConnectSec) * time.Second,
@@ -90,6 +98,9 @@ func main() {
 	}
 	api.Obs = store
 	api.Instance = instance
+	api.Discovery = apiDiscovery
+	api.AutoPrefix = c.APIRoutePrefix
+	api.UpstreamScheme = c.APIUpstreamScheme
 	api.StartWatching()
 
 	consoleAPI := &console.API{
@@ -99,6 +110,7 @@ func main() {
 		Sessions:  plane.Store,
 		Store:     store,
 		APIPlane:  api,
+		Discovery: apiDiscovery,
 		Instance:  instance,
 		Version:   version,
 		StartedAt: time.Now(),

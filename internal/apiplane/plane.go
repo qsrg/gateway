@@ -1,10 +1,12 @@
-// Package apiplane 实现常规 API 面：YAML 路由表「路径前缀 → 静态 upstream 列表」，
-// 前缀匹配 + 可选去前缀 + 轮询，配置文件热加载（mtime 轮询 + SIGHUP）。
+// Package apiplane 实现常规 API 面：显式路由 + 统一前缀自动发现路由。
+// 注册发现见 docs/adr/0004-api-auto-discovery.md。
 package apiplane
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -12,6 +14,7 @@ import (
 	"os/signal"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -19,34 +22,45 @@ import (
 	"github.com/zeromicro/go-zero/core/conf"
 	"github.com/zeromicro/go-zero/core/logx"
 
+	"gateway/internal/discovery"
 	"gateway/internal/obs"
 )
 
-// RouteRule 是一条前缀路由规则。发布后不可变；轮询计数内嵌其中。
+// RouteRule 是一条显式前缀路由。Service 与 Upstreams 必须且只能配置一个。
 type RouteRule struct {
 	Prefix      string   `json:"prefix"`
 	StripPrefix bool     `json:"stripPrefix,optional"`
-	Upstreams   []string `json:"upstreams"`
-	next        atomic.Int64
+	Service     string   `json:"service,optional"`
+	Upstreams   []string `json:"upstreams,optional"`
 }
 
 type routeFile struct {
 	Routes []*RouteRule `json:"routes"`
 }
 
-// Plane 是常规 API 面处理器，挂在 go-zero 的 NotFound 位（动态前缀路由）。
+// Plane 是常规 API 面处理器，挂在 go-zero 的 NotFound 位。
 type Plane struct {
 	file         string
 	rules        atomic.Pointer[[]*RouteRule]
 	proxyTimeout time.Duration
 	modTime      atomic.Int64
 	loadedAt     atomic.Int64
-	Obs          obs.Store // 调用信息与审计；nil 时跳过
-	Instance     string
+	counters     sync.Map // 路由/服务轮询游标：map[string]*atomic.Int64
+
+	Discovery      *discovery.Registry
+	AutoPrefix     string // 默认 /api
+	UpstreamScheme string // 默认 http
+	Obs            obs.Store
+	Instance       string
 }
 
 func New(file string, proxyTimeout time.Duration) (*Plane, error) {
-	p := &Plane{file: file, proxyTimeout: proxyTimeout}
+	p := &Plane{
+		file:           file,
+		proxyTimeout:   proxyTimeout,
+		AutoPrefix:     "/api",
+		UpstreamScheme: "http",
+	}
 	if err := p.load(); err != nil {
 		return nil, err
 	}
@@ -70,17 +84,21 @@ func (p *Plane) load() error {
 			return fmt.Errorf("route %d: duplicate prefix %s", i, rule.Prefix)
 		}
 		seen[rule.Prefix] = true
-		if len(rule.Upstreams) == 0 {
-			return fmt.Errorf("route %d (%s): at least one upstream required", i, rule.Prefix)
+		if (rule.Service == "") == (len(rule.Upstreams) == 0) {
+			return fmt.Errorf("route %d (%s): exactly one of service/upstreams is required", i, rule.Prefix)
+		}
+		if rule.Service != "" {
+			if err := discovery.ValidateServiceID(rule.Service); err != nil {
+				return fmt.Errorf("route %d (%s): %w", i, rule.Prefix, err)
+			}
 		}
 		for _, u := range rule.Upstreams {
 			parsed, err := url.Parse(u)
-			if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 				return fmt.Errorf("route %d (%s): invalid upstream %q", i, rule.Prefix, u)
 			}
 		}
 	}
-	// 最长前缀优先匹配。
 	sort.Slice(f.Routes, func(a, b int) bool { return len(f.Routes[a].Prefix) > len(f.Routes[b].Prefix) })
 	p.rules.Store(&f.Routes)
 	p.loadedAt.Store(time.Now().UnixNano())
@@ -88,8 +106,7 @@ func (p *Plane) load() error {
 	return nil
 }
 
-// StartWatching 启动热加载：文件 mtime 轮询（2s）+ SIGHUP。
-// 解析失败时保留旧配置并记日志。
+// StartWatching 启动热加载：文件 mtime 轮询（2s）+ SIGHUP。解析失败保留旧配置。
 func (p *Plane) StartWatching() {
 	go func() {
 		for range time.Tick(2 * time.Second) {
@@ -137,37 +154,71 @@ func (p *Plane) reload() {
 	}
 }
 
-// ServeHTTP 实现动态前缀路由。挂在 go-zero NotFound 位：匹配不到任何路由的请求落到这里。
+// ServeHTTP 先匹配显式路由，再尝试 /api/<服务ID>/... 自动发现路由。
 func (p *Plane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	rules := *p.rules.Load()
 	path := r.URL.Path
-	for _, rule := range rules {
-		// 前缀按段匹配：/api/user 匹配 /api/user 和 /api/user/...，但不匹配 /api/users。
+	for _, rule := range *p.rules.Load() {
 		if path == rule.Prefix || strings.HasPrefix(path, rule.Prefix+"/") {
-			p.proxy(rule, w, r)
+			outPath := path
+			if rule.StripPrefix {
+				outPath = "/" + strings.TrimPrefix(strings.TrimPrefix(path, rule.Prefix), "/")
+			}
+			var targets []string
+			rrKey := "route:" + rule.Prefix
+			if rule.Service != "" {
+				targets = p.resolve(rule.Service)
+			} else {
+				targets = append([]string(nil), rule.Upstreams...)
+			}
+			p.proxy(w, r, targets, outPath, rrKey)
 			return
 		}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusNotFound)
-	_, _ = w.Write([]byte(`{"error":"no route matched"}`))
-}
 
-func (p *Plane) proxy(rule *RouteRule, w http.ResponseWriter, r *http.Request) {
-	idx := int(rule.next.Add(1)) % len(rule.Upstreams)
-	target, err := url.Parse(rule.Upstreams[idx])
-	if err != nil { // load 时已校验，防御性兜底
-		http.Error(w, "bad upstream", http.StatusBadGateway)
+	service, outPath, ok := p.parseAutoRoute(path)
+	if !ok {
+		writeProxyError(w, http.StatusNotFound, "no route matched")
 		return
 	}
-	outPath := r.URL.Path
-	if rule.StripPrefix {
-		outPath = "/" + strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, rule.Prefix), "/")
-	}
+	p.proxy(w, r, p.resolve(service), outPath, "auto:"+service)
+}
 
-	// 调用信息采集：statusRecorder 捕获上游响应状态码。
+func (p *Plane) resolve(service string) []string {
+	if p.Discovery == nil {
+		return nil
+	}
+	return p.Discovery.Resolve(service, p.UpstreamScheme)
+}
+
+func (p *Plane) parseAutoRoute(path string) (service, outPath string, ok bool) {
+	prefix := "/" + strings.Trim(p.AutoPrefix, "/")
+	if path != prefix && !strings.HasPrefix(path, prefix+"/") {
+		return "", "", false
+	}
+	rest := strings.TrimPrefix(strings.TrimPrefix(path, prefix), "/")
+	if rest == "" {
+		return "", "", false
+	}
+	parts := strings.SplitN(rest, "/", 2)
+	if discovery.ValidateServiceID(parts[0]) != nil {
+		return "", "", false
+	}
+	outPath = "/"
+	if len(parts) == 2 && parts[1] != "" {
+		outPath += parts[1]
+	}
+	return parts[0], outPath, true
+}
+
+func (p *Plane) nextIndex(key string, n int) int {
+	value, _ := p.counters.LoadOrStore(key, new(atomic.Int64))
+	counter := value.(*atomic.Int64)
+	return int(counter.Add(1)) % n
+}
+
+func (p *Plane) proxy(w http.ResponseWriter, r *http.Request, targets []string, outPath, rrKey string) {
 	start := time.Now()
-	rec := &statusRecorder{ResponseWriter: w, status: 200}
+	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 	defer func() {
 		if p.Obs != nil {
 			p.Obs.RecordCall(obs.CallRecord{
@@ -179,12 +230,34 @@ func (p *Plane) proxy(rule *RouteRule, w http.ResponseWriter, r *http.Request) {
 				DurationMS: time.Since(start).Milliseconds(),
 				OK:         rec.status < 500,
 				Error:      rec.errText,
+				Attempts:   rec.attempts,
 			})
 		}
 	}()
 
+	if len(targets) == 0 {
+		rec.errText = "no healthy upstream instance"
+		rec.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = rec.Write([]byte(`{"error":"no healthy upstream instance"}`))
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), p.proxyTimeout)
 	defer cancel()
+	base := p.nextIndex(rrKey, len(targets))
+	p.attempt(ctx, rec, r, targets, outPath, base, 0, "")
+}
+
+// attempt 执行一次转发。仅幂等无体请求在建连失败时换实例重试一次（ADR-0004）。
+func (p *Plane) attempt(ctx context.Context, rec *statusRecorder, r *http.Request, targets []string,
+	outPath string, base, attemptNo int, firstErr string) {
+	rec.attempts = attemptNo + 1
+	target, err := url.Parse(targets[(base+attemptNo)%len(targets)])
+	if err != nil {
+		rec.errText = err.Error()
+		rec.WriteHeader(http.StatusBadGateway)
+		return
+	}
 
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -192,23 +265,60 @@ func (p *Plane) proxy(rule *RouteRule, w http.ResponseWriter, r *http.Request) {
 			pr.Out.URL.Path = singleJoiningSlash(target.Path, outPath)
 			pr.SetXForwarded()
 		},
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			logx.Errorf("[apiplane] proxy %s -> %s failed: %v", r.URL.Path, target, err)
-			rec.errText = err.Error()
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadGateway)
-			_, _ = w.Write([]byte(`{"error":"upstream unreachable"}`))
+		ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, proxyErr error) {
+			logx.Errorf("[apiplane] proxy %s -> %s failed (attempt %d): %v", r.URL.Path, target, attemptNo+1, proxyErr)
+			if attemptNo == 0 && canRetry(r, proxyErr, len(targets)) {
+				p.attempt(ctx, rec, r, targets, outPath, base, 1, proxyErr.Error())
+				return
+			}
+			rec.errText = proxyErr.Error()
+			if firstErr != "" {
+				rec.errText = "first: " + firstErr + "; final: " + proxyErr.Error()
+			}
+			rec.WriteHeader(http.StatusBadGateway)
+			_, _ = rec.Write([]byte(`{"error":"upstream unreachable"}`))
 		},
 	}
 	rp.ServeHTTP(rec, r.WithContext(ctx))
+	if firstErr != "" && rec.errText == "" {
+		// 重试成功也保留首次失败原因，调用信息中 OK=true + Error 非空表示「重试后成功」。
+		rec.errText = "first attempt: " + firstErr
+	}
 }
 
-// statusRecorder 捕获响应状态码供调用信息使用。
+func canRetry(r *http.Request, err error, targetCount int) bool {
+	if targetCount < 2 || r.ContentLength != 0 || r.Context().Err() != nil {
+		return false
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+	default:
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+func writeProxyError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = fmt.Fprintf(w, `{"error":%q}`, msg)
+}
+
+// statusRecorder 捕获响应状态码和尝试次数供调用信息使用。
 type statusRecorder struct {
 	http.ResponseWriter
-	status  int
-	errText string
-	wrote   bool
+	status   int
+	errText  string
+	attempts int
+	wrote    bool
 }
 
 func (s *statusRecorder) WriteHeader(code int) {
@@ -227,19 +337,20 @@ func (s *statusRecorder) Flush() {
 
 // RouteStatus 是控制台路由表的只读视图。
 type RouteStatus struct {
-	Routes   []RouteRuleView `json:"routes"`
-	File     string          `json:"file"`
-	ModTime  time.Time       `json:"modTime"`
-	LoadedAt time.Time       `json:"loadedAt"`
+	Routes     []RouteRuleView `json:"routes"`
+	File       string          `json:"file"`
+	ModTime    time.Time       `json:"modTime"`
+	LoadedAt   time.Time       `json:"loadedAt"`
+	AutoPrefix string          `json:"autoPrefix"`
 }
 
 type RouteRuleView struct {
 	Prefix      string   `json:"prefix"`
 	StripPrefix bool     `json:"stripPrefix"`
-	Upstreams   []string `json:"upstreams"`
+	Service     string   `json:"service,omitempty"`
+	Upstreams   []string `json:"upstreams,omitempty"`
 }
 
-// Status 返回当前路由表与热加载状态。
 func (p *Plane) Status() RouteStatus {
 	rules := *p.rules.Load()
 	views := make([]RouteRuleView, 0, len(rules))
@@ -247,17 +358,22 @@ func (p *Plane) Status() RouteStatus {
 		views = append(views, RouteRuleView{
 			Prefix:      rule.Prefix,
 			StripPrefix: rule.StripPrefix,
+			Service:     rule.Service,
 			Upstreams:   rule.Upstreams,
 		})
 	}
-	st := RouteStatus{Routes: views, File: p.file, LoadedAt: time.Unix(0, p.loadedAt.Load())}
+	st := RouteStatus{
+		Routes:     views,
+		File:       p.file,
+		LoadedAt:   time.Unix(0, p.loadedAt.Load()),
+		AutoPrefix: p.AutoPrefix,
+	}
 	if fi, err := os.Stat(p.file); err == nil {
 		st.ModTime = fi.ModTime()
 	}
 	return st
 }
 
-// singleJoiningSlash 语义与 httputil 默认拼接一致（MVP 上游一般不带路径）。
 func singleJoiningSlash(a, b string) string {
 	aslash := strings.HasSuffix(a, "/")
 	bslash := strings.HasPrefix(b, "/")

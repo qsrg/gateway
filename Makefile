@@ -6,6 +6,7 @@ fmt:
 build: frontend
 	go build -o bin/gateway .
 	go build -o bin/demo-upstream ./cmd/demo-upstream
+	go build -o bin/demo-api-upstream ./cmd/demo-api-upstream
 
 frontend:
 	cd frontend && npm install && npm run build

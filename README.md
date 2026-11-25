@@ -2,7 +2,7 @@
 
 基于 go-zero 的单进程双能力网关：
 
-- **常规 API 面**：YAML 路由表「路径前缀 → 静态 upstream 列表」，前缀匹配 + 可选去前缀 + 轮询 + 热加载；
+- **常规 API 面**：`/api/<服务ID>/**` 统一前缀自动发现路由，微服务直写 etcd 注册，无需逐服务配置；实例轮询、lease 摘除、幂等请求连接失败换实例重试一次；显式路由（自定义 service 路径或静态 upstream）优先并支持热加载；
 - **MCP 面（聚合枢纽）**：对 Agent 暴露统一 `/mcp` 端点，合并各 MCP Server 的工具（`<server>__<tool>` 命名空间），`tools/call` 按前缀路由；另有 `/mcp/{server}` 直连端点（单 server 视图、原始工具名）。MCP Server 通过注册 API 动态注册，etcd lease + HTTP 心跳实现故障自动摘除。
 - **控制台**：内嵌 `/_console`（Vue 3 + Element Plus SPA），注册表管理、路由只读、会话列表与踢会话、调用信息、审计、日志 tail。免鉴权（信任内网，勿暴露公网）。
 
@@ -63,6 +63,75 @@ routes:
       - http://127.0.0.1:19002
 ```
 
+## 常规 API 自动服务发现（ADR-0004）
+
+### 调用与注册
+
+微服务注册后自动获得路由，无需修改 `routes.yaml`：
+
+```text
+/api/user-api/users/1 → http://<user-api实例>/users/1
+/api/user-api         → http://<user-api实例>/
+```
+
+注册协议（与 MCP `/mcp-gateway/servers` 完全隔离）：
+
+```text
+key:   /api-services/<服务ID>/<leaseID>
+value: host:port                 # 不写 http/https
+TTL:   10 秒，自动 KeepAlive
+```
+
+- 服务 ID：1–63 位小写字母/数字/连字符；
+- 微服务直接写 etcd，只有 ready 后才注册，退出前主动注销；
+- 默认上游统一 HTTP；`apiUpstreamScheme: https` 可统一切换 HTTPS，客户端到网关的 TLS 独立；
+- 无实例返回 503，连接失败返回 502，无匹配路由返回 404；
+- 仅 GET/HEAD/OPTIONS 且无请求体的请求，在建连失败且未收到上游响应时换实例最多重试一次；上游已响应、非幂等请求与 MCP tools/call 不重试。
+
+### 微服务接入
+
+```go
+registration, err := apireg.Register(apireg.Config{
+    Endpoints: []string{"127.0.0.1:2379"},
+    ServiceID: "user-api",
+    Address:   "10.0.0.12:8081", // 本实例对网关可达的地址
+})
+if err != nil { return err }
+defer registration.Close() // 退出前主动注销
+```
+
+导入包为 `gateway/pkg/apireg`。可运行示例：
+
+```bash
+go build -o bin/demo-api-upstream ./cmd/demo-api-upstream
+./bin/demo-api-upstream -addr 127.0.0.1:18201 -service user-api
+./bin/demo-api-upstream -addr 127.0.0.1:18202 -service user-api
+curl http://127.0.0.1:8080/api/user-api/users/1
+```
+
+注意：go-zero v1.11.0 自带 Publisher 的 etcd client 会拒绝现有 3.5 集群，因此接入包使用 client/v3 直接实现同等 lease/KeepAlive/断线重注册语义，不要求升级 etcd。
+
+### 显式路由（可选）
+
+显式路由优先于自动发现路由，用于自定义服务路径或未注册的外部上游：
+
+```yaml
+routes:
+  # 自定义路径 → 动态服务
+  - prefix: /internal/user
+    service: user-api
+    stripPrefix: true
+
+  # 静态 upstream，保留兼容
+  - prefix: /api/demo
+    stripPrefix: true
+    upstreams:
+      - http://127.0.0.1:19001
+      - http://127.0.0.1:19002
+```
+
+`service` 与 `upstreams` 必须且只能配置一个。例如已有 `/api/demo` 显式路由时，服务 ID `demo` 不会抢占它。
+
 ## MCP 面 API
 
 | 端点 | 方法 | 说明 |
@@ -83,10 +152,13 @@ routes:
 ```
 main.go                     组装与启动（go-zero rest + NotFound 位挂常规 API 面）
 internal/config/            配置与默认值
-internal/registry/          注册表：接口 + 内存实现（测试）+ etcd 实现（lease/watch）
+internal/registry/          MCP 注册表：接口 + 内存实现（测试）+ etcd 实现（lease/watch）
+internal/discovery/         API 服务注册表：/api-services 前缀 watch + 实例校验
 internal/mcpplane/          MCP 面：会话存储、上游管理、JSON-RPC 处理、管理 API
-internal/apiplane/          常规 API 面：路由表加载/热加载 + 反向代理
+internal/apiplane/          常规 API 面：自动发现/显式路由 + 安全重试 + 反向代理
+pkg/apireg/                 微服务 HTTP 注册接入包
 cmd/demo-upstream/          冒烟用演示 MCP Server
+cmd/demo-api-upstream/      自动发现演示 HTTP 微服务（直写 etcd）
 ```
 
 协议实现分工：**上游（网关→MCP Server）用 modelcontextprotocol/go-sdk 客户端**（含 initialize 握手、分页）；**下游（Agent→网关）为手写的受限 JSON-RPC 层**（MVP 只支持 5 个方法，见 ADR-0001）。
@@ -122,7 +194,7 @@ docker run -p 8080:8080 \
 
 ## 控制台
 
-打开 `http://<host>:8080/_console/`。功能：实例状态、MCP 注册表（注册/注销/工具列表/最近心跳）、路由表只读、会话列表与踢会话、调用信息（MySQL 持久化，可分页/过滤）、审计、日志 tail。
+打开 `http://<host>:8080/_console/`。功能：实例状态、MCP 注册表（注册/注销/工具列表/最近心跳）、API 服务（集群级注册实例与引用路由）、路由表只读、会话列表与踢会话、调用信息（MySQL 持久化，可分页/过滤，含重试次数）、审计、日志 tail。
 
 - **免鉴权**（ADR-0003）：任何能连到网关的人都能注册任意 MCP Server，**控制台与管理端点不得暴露公网**。
 - 人机双入口：`/_console/api/*`（控制台，免鉴权）与 `/_admin/*`（机器调用，保留 `X-Register-Token`），共用管理逻辑。

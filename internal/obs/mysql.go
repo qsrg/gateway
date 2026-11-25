@@ -2,11 +2,12 @@ package obs
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	mysqlDriver "github.com/go-sql-driver/mysql"
 
 	"github.com/zeromicro/go-zero/core/logx"
 )
@@ -21,6 +22,7 @@ CREATE TABLE IF NOT EXISTS calls (
   session_id VARCHAR(64) NOT NULL DEFAULT '',
   target VARCHAR(512) NOT NULL DEFAULT '',
   duration_ms BIGINT NOT NULL DEFAULT 0,
+  attempts INT NOT NULL DEFAULT 1,
   ok TINYINT(1) NOT NULL DEFAULT 1,
   error TEXT,
   INDEX idx_calls_created_at (created_at),
@@ -68,6 +70,13 @@ func NewMySQL(dsn string, retentionDays int) (*MySQL, error) {
 			return nil, fmt.Errorf("auto-create table: %w", err)
 		}
 	}
+	// 兼容已有 calls 表：新增重试次数字段；Duplicate column 表示已迁移。
+	if _, err := db.Exec("ALTER TABLE calls ADD COLUMN attempts INT NOT NULL DEFAULT 1"); err != nil {
+		var mysqlErr *mysqlDriver.MySQLError
+		if !errors.As(err, &mysqlErr) || mysqlErr.Number != 1060 {
+			return nil, fmt.Errorf("migrate calls.attempts: %w", err)
+		}
+	}
 	m := &MySQL{db: db, stopGC: make(chan struct{})}
 	m.batcher = newBatcher(m.flushCalls, 10000)
 	if retentionDays > 0 {
@@ -81,15 +90,15 @@ func (m *MySQL) flushCalls(batch []CallRecord) error {
 		return nil
 	}
 	var sb strings.Builder
-	sb.WriteString("INSERT INTO calls (created_at,instance,plane,source_ip,session_id,target,duration_ms,ok,error) VALUES ")
-	args := make([]any, 0, len(batch)*9)
+	sb.WriteString("INSERT INTO calls (created_at,instance,plane,source_ip,session_id,target,duration_ms,attempts,ok,error) VALUES ")
+	args := make([]any, 0, len(batch)*10)
 	for i, rec := range batch {
 		if i > 0 {
 			sb.WriteByte(',')
 		}
-		sb.WriteString("(?,?,?,?,?,?,?,?,?)")
+		sb.WriteString("(?,?,?,?,?,?,?,?,?,?)")
 		args = append(args, rec.CreatedAt, rec.Instance, rec.Plane, rec.SourceIP, rec.SessionID,
-			rec.Target, rec.DurationMS, rec.OK, nullIfEmpty(rec.Error))
+			rec.Target, rec.DurationMS, rec.Attempts, rec.OK, nullIfEmpty(rec.Error))
 	}
 	_, err := m.db.Exec(sb.String(), args...)
 	return err
@@ -128,7 +137,7 @@ func (m *MySQL) QueryCalls(q Query) (Page[CallRecord], error) {
 		return Page[CallRecord]{}, err
 	}
 	rows, err := m.db.Query(
-		"SELECT id,created_at,instance,plane,source_ip,session_id,target,duration_ms,ok,COALESCE(error,'') FROM calls"+
+		"SELECT id,created_at,instance,plane,source_ip,session_id,target,duration_ms,attempts,ok,COALESCE(error,'') FROM calls"+
 			where+" ORDER BY id DESC LIMIT ? OFFSET ?",
 		append(args, q.PageSize, (q.Page-1)*q.PageSize)...)
 	if err != nil {
@@ -140,7 +149,7 @@ func (m *MySQL) QueryCalls(q Query) (Page[CallRecord], error) {
 		var rec CallRecord
 		var id int64
 		if err := rows.Scan(&id, &rec.CreatedAt, &rec.Instance, &rec.Plane, &rec.SourceIP,
-			&rec.SessionID, &rec.Target, &rec.DurationMS, &rec.OK, &rec.Error); err != nil {
+			&rec.SessionID, &rec.Target, &rec.DurationMS, &rec.Attempts, &rec.OK, &rec.Error); err != nil {
 			return page, err
 		}
 		page.Items = append(page.Items, rec)

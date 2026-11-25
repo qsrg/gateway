@@ -23,6 +23,7 @@ func (a *API) Routes() []rest.Route {
 		{Method: http.MethodGet, Path: "/_console/api/sessions", Handler: a.HandleSessions},
 		{Method: http.MethodDelete, Path: "/_console/api/sessions/:id", Handler: a.kickSession},
 		{Method: http.MethodGet, Path: "/_console/api/routes", Handler: a.HandleRoutes},
+		{Method: http.MethodGet, Path: "/_console/api/api-services", Handler: a.HandleAPIServices},
 		{Method: http.MethodGet, Path: "/_console/api/calls", Handler: a.HandleCalls},
 		{Method: http.MethodGet, Path: "/_console/api/audits", Handler: a.HandleAudits},
 		{Method: http.MethodGet, Path: "/_console/api/logs", Handler: a.HandleLogs},
