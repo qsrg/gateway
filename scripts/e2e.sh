@@ -26,8 +26,8 @@ step "启动上游与网关"
 ./bin/demo-upstream -addr 127.0.0.1:18101 & PIDS+=($!)
 ./bin/demo-upstream -addr 127.0.0.1:18102 & PIDS+=($!)
 python3 -m http.server 19011 --directory /tmp >/dev/null 2>&1 & PIDS+=($!)
-./bin/demo-api-upstream -addr 127.0.0.1:18201 -service user-api -prefix /api-services-e2e & API1=$!; PIDS+=($API1)
-./bin/demo-api-upstream -addr 127.0.0.1:18202 -service user-api -prefix /api-services-e2e & API2=$!; PIDS+=($API2)
+./bin/demo-api-upstream -addr 127.0.0.1:18301 -service user-api -prefix /api-services-e2e & API1=$!; PIDS+=($API1)
+./bin/demo-api-upstream -addr 127.0.0.1:18302 -service user-api -prefix /api-services-e2e & API2=$!; PIDS+=($API2)
 ./bin/gateway -f etc/e2e.yaml & PIDS+=($!)
 sleep 2
 
@@ -98,7 +98,7 @@ kill -TERM "$API2"
 wait_api_instances 0 || fail "empty after all shutdown"
 code=$(curl -s -o /dev/null -w '%{http_code}' "$GW/api/user-api/hello")
 [ "$code" = "503" ] || fail "empty service should 503, got $code"
-./bin/demo-api-upstream -addr 127.0.0.1:18201 -service user-api -prefix /api-services-e2e & API1=$!; PIDS+=($API1)
+./bin/demo-api-upstream -addr 127.0.0.1:18301 -service user-api -prefix /api-services-e2e & API1=$!; PIDS+=($API1)
 wait_api_instances 1 || fail "service recovered after re-register"
 code=$(curl -s -o /dev/null -w '%{http_code}' "$GW/api/user-api/hello")
 [ "$code" = "200" ] || fail "auto route after recovery: HTTP $code"

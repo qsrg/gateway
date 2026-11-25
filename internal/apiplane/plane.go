@@ -80,6 +80,7 @@ func (p *Plane) load() error {
 		if rule.Prefix == "" || !strings.HasPrefix(rule.Prefix, "/") {
 			return fmt.Errorf("route %d: prefix must start with /", i)
 		}
+		rule.Prefix = "/" + strings.Trim(rule.Prefix, "/")
 		if seen[rule.Prefix] {
 			return fmt.Errorf("route %d: duplicate prefix %s", i, rule.Prefix)
 		}
@@ -158,7 +159,7 @@ func (p *Plane) reload() {
 func (p *Plane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	for _, rule := range *p.rules.Load() {
-		if path == rule.Prefix || strings.HasPrefix(path, rule.Prefix+"/") {
+		if matchesPrefix(path, rule.Prefix) {
 			outPath := path
 			if rule.StripPrefix {
 				outPath = "/" + strings.TrimPrefix(strings.TrimPrefix(path, rule.Prefix), "/")
@@ -181,6 +182,13 @@ func (p *Plane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.proxy(w, r, p.resolve(service), outPath, "auto:"+service)
+}
+
+func matchesPrefix(path, prefix string) bool {
+	if prefix == "/" {
+		return true
+	}
+	return path == prefix || strings.HasPrefix(path, prefix+"/")
 }
 
 func (p *Plane) resolve(service string) []string {

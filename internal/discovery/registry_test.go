@@ -18,12 +18,12 @@ func TestValidateServiceIDAndAddress(t *testing.T) {
 			t.Fatalf("%q should be invalid", id)
 		}
 	}
-	for _, address := range []string{"10.0.0.12:8081", "127.0.0.1:80", "[::1]:8080"} {
+	for _, address := range []string{"10.0.0.12:8081", "127.0.0.1:80", "[::1]:8080", "user-api:8080"} {
 		if _, ok := ValidateAddress(address); !ok {
 			t.Fatalf("%s should be valid", address)
 		}
 	}
-	for _, address := range []string{"", "http://10.0.0.1:80", "10.0.0.1", "10.0.0.1:0", "host:99999", "a:80/path"} {
+	for _, address := range []string{"", "http://10.0.0.1:80", "10.0.0.1", "10.0.0.1:0", "host:99999", "a:80/path", "bad host:8081"} {
 		if _, ok := ValidateAddress(address); ok {
 			t.Fatalf("%q should be invalid", address)
 		}

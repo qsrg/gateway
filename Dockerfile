@@ -10,6 +10,8 @@ RUN npm run build
 FROM golang:1.26-alpine AS builder
 WORKDIR /app
 COPY go.mod go.sum ./
+# 根模块通过本地 replace 引用独立 apireg 子模块，下载依赖前必须提供其 go.mod。
+COPY pkg/apireg/go.mod pkg/apireg/go.sum ./pkg/apireg/
 RUN go mod download
 COPY . .
 # 用刚构建的前端产物覆盖（本地 dist 也入库，此处保证镜像内是最新构建）

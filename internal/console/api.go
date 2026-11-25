@@ -196,8 +196,8 @@ func (a *API) HandleAPIServices(w http.ResponseWriter, r *http.Request) {
 	for id, view := range byID {
 		autoPrefix := status.AutoPrefix + "/" + id
 		overridden := false
-		for _, route := range view.Routes {
-			if route == autoPrefix {
+		for _, rule := range status.Routes {
+			if routeCovers(rule.Prefix, autoPrefix) {
 				overridden = true
 				break
 			}
@@ -213,6 +213,14 @@ func (a *API) HandleAPIServices(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	writeJSON(w, http.StatusOK, out)
+}
+
+// routeCovers 与 apiplane 的前缀语义一致：显式 /api 会覆盖 /api/user-api 自动路由。
+func routeCovers(explicitPrefix, autoPrefix string) bool {
+	if explicitPrefix == "/" {
+		return true
+	}
+	return autoPrefix == explicitPrefix || strings.HasPrefix(autoPrefix, explicitPrefix+"/")
 }
 
 // parseQuery 从 URL query 解析分页/过滤参数。

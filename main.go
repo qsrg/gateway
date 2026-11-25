@@ -23,7 +23,7 @@ import (
 	"gateway/internal/registry"
 )
 
-const version = "0.3.0"
+const version = "0.3.1"
 
 var configFile = flag.String("f", "etc/gateway.yaml", "the config file")
 
@@ -61,7 +61,10 @@ func main() {
 	defer etcdCli.Close()
 
 	ctx := context.Background()
-	reg, err := registry.NewEtcd(ctx, etcdCli, c.Etcd.Prefix, c.LeaseTTL)
+	// MCP 与 API 初始快照都设置上限：etcd 停机时先以空注册表启动，后台持续重同步。
+	registryCtx, cancelRegistry := context.WithTimeout(ctx, 5*time.Second)
+	reg, err := registry.NewEtcd(registryCtx, etcdCli, c.Etcd.Prefix, c.LeaseTTL)
+	cancelRegistry()
 	if err != nil {
 		panic(err)
 	}

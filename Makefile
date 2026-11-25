@@ -1,4 +1,4 @@
-.PHONY: build frontend test run e2e bench docker fmt
+.PHONY: build frontend test run e2e bench docker fmt test-consumer
 
 fmt:
 	gofmt -w .
@@ -13,6 +13,10 @@ frontend:
 
 test:
 	go test ./...
+	cd pkg/apireg && go test ./...
+
+test-consumer:
+	bash scripts/test-consumer.sh
 
 run: build
 	./bin/gateway -f etc/gateway.yaml

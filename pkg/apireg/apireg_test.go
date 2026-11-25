@@ -9,6 +9,7 @@ func TestRegisterValidation(t *testing.T) {
 		"bad service":     func(c *Config) { c.ServiceID = "Bad_Service" },
 		"scheme in value": func(c *Config) { c.Address = "http://127.0.0.1:8080" },
 		"missing port":    func(c *Config) { c.Address = "127.0.0.1" },
+		"invalid host":    func(c *Config) { c.Address = "bad host:8080" },
 	} {
 		cfg := base
 		mutate(&cfg)

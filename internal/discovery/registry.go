@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -138,6 +139,10 @@ func ValidateAddress(value string) (string, bool) {
 	}
 	portNumber, err := strconv.Atoi(port)
 	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return "", false
+	}
+	parsed, err := url.Parse("http://" + value)
+	if err != nil || parsed.Host == "" || parsed.Hostname() == "" {
 		return "", false
 	}
 	return value, true
