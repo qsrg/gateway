@@ -72,7 +72,7 @@ func TestConnectDuringCloseUpstream(t *testing.T) {
 	sess := p.Store.Create("")
 	resCh := startConnect(t, p, sess, info)
 	<-started
-	p.Store.CloseUpstream("alpha") // 清理发生在握手进行中
+	p.Store.CloseUpstreamInstance("alpha", info.InstanceID) // 清理发生在握手进行中
 	release()
 	assertNotPublished(t, sess, resCh)
 }

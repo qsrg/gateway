@@ -20,6 +20,7 @@ func (a *API) Routes() []rest.Route {
 		{Method: http.MethodPost, Path: "/_console/api/servers", Handler: a.HandleRegister},
 		{Method: http.MethodGet, Path: "/_console/api/servers/:name/tools", Handler: a.serverTools},
 		{Method: http.MethodDelete, Path: "/_console/api/servers/:name", Handler: a.deregister},
+		{Method: http.MethodDelete, Path: "/_console/api/servers/:name/:instance", Handler: a.deregisterInstance},
 		{Method: http.MethodGet, Path: "/_console/api/sessions", Handler: a.HandleSessions},
 		{Method: http.MethodDelete, Path: "/_console/api/sessions/:id", Handler: a.kickSession},
 		{Method: http.MethodGet, Path: "/_console/api/routes", Handler: a.HandleRoutes},
@@ -46,6 +47,17 @@ func (a *API) deregister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.HandleDeregister(w, r, name)
+}
+
+func (a *API) deregisterInstance(w http.ResponseWriter, r *http.Request) {
+	vars := pathvar.Vars(r)
+	name, ok := vars["name"]
+	instanceID, idOK := vars["instance"]
+	if !ok || !idOK {
+		writeErr(w, http.StatusBadRequest, "missing server or instance id")
+		return
+	}
+	a.HandleDeregisterInstance(w, r, name, instanceID)
 }
 
 func (a *API) kickSession(w http.ResponseWriter, r *http.Request) {

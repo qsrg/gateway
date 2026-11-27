@@ -2,7 +2,7 @@
   <div>
     <div style="margin-bottom: 12px; display: flex; gap: 8px; align-items: center">
       <el-button @click="load">刷新</el-button>
-      <el-text type="info" size="small">实例级数据：仅显示当前实例内存中的活跃会话</el-text>
+      <el-text type="info" size="small">全局目录（etcd）：展示所有网关实例的活跃会话；目录只含元数据</el-text>
     </div>
     <el-table :data="sessions" border stripe>
       <el-table-column label="会话 ID" width="280">
@@ -17,6 +17,7 @@
           </el-tag>
         </template>
       </el-table-column>
+      <el-table-column prop="ownerInstance" label="Owner 网关" width="190" show-overflow-tooltip />
       <el-table-column label="创建时间" width="200">
         <template #default="{ row }">{{ fmt(row.createdAt) }}</template>
       </el-table-column>

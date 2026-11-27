@@ -30,7 +30,7 @@ go build -o bin/demo-upstream ./cmd/demo-upstream
 ```bash
 curl -X POST http://127.0.0.1:8080/_admin/mcp-servers \
   -H 'X-Register-Token: change-me' \
-  -d '{"name":"demo1","url":"http://127.0.0.1:19101"}'
+  -d '{"name":"demo1","instanceId":"demo1-i1","url":"http://127.0.0.1:19101"}'
 ```
 
 Agent 侧（JSON-RPC 2.0 over Streamable HTTP，`POST /mcp`）：
@@ -49,6 +49,20 @@ curl -s -X POST http://127.0.0.1:8080/mcp \
   -H 'Content-Type: application/json' -H "Mcp-Session-Id: $SID" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"demo1__echo","arguments":{"message":"hi"}}}'
 ```
+
+## 生产多实例
+
+完整方案见 [生产多实例改造方案](docs/design/2026-11-26-multi-instance.md)，参考配置见 [deploy/](deploy/README.md)。核心模型：
+
+- 普通 API：前置入口与 API 实例都轮询，无需粘性；
+- MCP 注册/心跳：任意网关受理，写共享 etcd；
+- MCP Agent 调用：前置入口按 `Mcp-Session-Id` 一致性哈希；
+- initialize 的 `$request_id` 同时作为哈希键与 `X-Gateway-Session-Seed`，保证初始选择与后续会话归属一致；
+- 网关在每个 Agent 会话内用 Rendezvous 哈希绑定一个 MCP 上游实例，同服务副本不重复聚合工具；
+- 控制台通过 etcd 元数据目录展示全局会话，实例 lease 负责故障清理；踢会话复用粘性路由；
+- 故障采用重建而非网络会话迁移。
+
+新增 `GET /healthz` 供逐实例健康检查。
 
 ## 配置
 
@@ -146,9 +160,11 @@ routes:
 | `/mcp` | POST | 统一聚合端点。支持 initialize / notifications / ping / tools/list / tools/call；批量数组不支持（解析错误）；回 application/json；GET 流 405 |
 | `/mcp/{server}` | POST | 直连端点，单 server 视图，工具名无前缀 |
 | `/mcp`、`/mcp/{server}` | DELETE | 关闭会话（含对应上游会话） |
-| `/_admin/mcp-servers` | POST | 注册 `{name,url,authHeaders}`；token 鉴权（`X-Register-Token`）；同名 409；新 server 不可达 502 |
-| `/_admin/mcp-servers/{server}` | DELETE | 注销 |
-| `/_admin/mcp-servers/{server}/heartbeat` | POST | 心跳 = 重放注册体（幂等 upsert，刷新 etcd lease）；心跳停止 → lease 到期自动摘除；lease 过期后心跳可自动重建注册 |
+| `/_admin/mcp-servers` | POST | 注册实例 `{name,instanceId,url,authHeaders}`；token 鉴权；同实例 409；不可达 502 |
+| `/_admin/mcp-servers/{server}` | DELETE | 注销该服务全部实例 |
+| `/_admin/mcp-servers/{server}/{instance}` | DELETE | 只注销指定实例 |
+| `/_admin/mcp-servers/{server}/heartbeat` | POST | 心跳体重放 `{name,instanceId,url,...}`，刷新该实例 lease |
+| `/_admin/mcp-sessions/{id}` | DELETE | 踢会话；路径与 `Mcp-Session-Id` 头必须一致，供前置粘性定位 owner |
 
 会话语义：网关重启后会话全部失效（Agent 重连）；会话按端点作用域隔离（聚合会话不能用于直连端点）。
 
@@ -159,7 +175,8 @@ routes:
 ```
 main.go                     组装与启动（go-zero rest + NotFound 位挂常规 API 面）
 internal/config/            配置与默认值
-internal/registry/          MCP 注册表：接口 + 内存实现（测试）+ etcd 实现（lease/watch）
+internal/registry/          MCP 服务/实例注册表：独立 lease/watch + 实例回调
+internal/sessiondir/        etcd 全局会话目录（仅元数据，实例级 lease）
 internal/discovery/         API 服务注册表：/api-services 前缀 watch + 实例校验
 internal/mcpplane/          MCP 面：会话存储、上游管理、JSON-RPC 处理、管理 API
 internal/apiplane/          常规 API 面：自动发现/显式路由 + 安全重试 + 反向代理
@@ -201,7 +218,7 @@ docker run -p 8080:8080 \
 
 ## 控制台
 
-打开 `http://<host>:8080/_console/`。功能：实例状态、MCP 注册表（注册/注销/工具列表/最近心跳）、API 服务（集群级注册实例与引用路由）、路由表只读、会话列表与踢会话、调用信息（MySQL 持久化，可分页/过滤，含重试次数）、审计、日志 tail。
+打开 `http://<host>:8080/_console/`。功能：实例状态、MCP 注册表（服务/多实例、注册/注销/工具列表）、API 服务（集群级注册实例与引用路由）、路由表只读、全局会话目录与踢会话、调用信息（MySQL 持久化，可分页/过滤，含重试次数）、审计、日志 tail。
 
 - **免鉴权**（ADR-0003）：任何能连到网关的人都能注册任意 MCP Server，**控制台与管理端点不得暴露公网**。
 - 人机双入口：`/_console/api/*`（控制台，免鉴权）与 `/_admin/*`（机器调用，保留 `X-Register-Token`），共用管理逻辑。
@@ -220,4 +237,4 @@ go build -o bin/gateway .   # 前端改动后需重新编译二进制才生效
 
 ## MVP 边界（后续迭代候选）
 
-无鉴权/限流/熔断/灰度；无 gRPC；无 resources/prompts 聚合；无工具列表缓存与 `tools/list_changed` 订阅；单实例（多副本需 SLB + 会话粘性）；下游不做 SSE 流（进度通知不透传）；控制台无用户体系/RBAC、无路由编辑、无跨实例聚合视图。
+无鉴权/限流/熔断/灰度；无 gRPC；无 resources/prompts 聚合；无工具列表缓存与 `tools/list_changed` 订阅；多网关采用 header 粘性 + 失效重建，不做共享网络会话迁移；下游不做 SSE 流（进度通知不透传）；控制台无用户体系/RBAC、无路由编辑。

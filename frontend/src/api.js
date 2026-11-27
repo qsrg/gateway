@@ -24,8 +24,12 @@ export const api = {
   serverTools: (name) => request(`/servers/${encodeURIComponent(name)}/tools`),
   register: (info) => request('/servers', { method: 'POST', body: JSON.stringify(info) }),
   deregister: (name) => request(`/servers/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  deregisterInstance: (name, id) => request(`/servers/${encodeURIComponent(name)}/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   sessions: () => request('/sessions'),
-  kickSession: (id) => request(`/sessions/${id}`, { method: 'DELETE' }),
+  kickSession: (id) => request(`/sessions/${id}`, {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': id },
+  }),
   routes: () => request('/routes'),
   apiServices: () => request('/api-services'),
   calls: (params) => request('/calls?' + new URLSearchParams(clean(params))),

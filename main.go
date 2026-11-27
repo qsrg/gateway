@@ -21,9 +21,10 @@ import (
 	"gateway/internal/mcpplane"
 	"gateway/internal/obs"
 	"gateway/internal/registry"
+	"gateway/internal/sessiondir"
 )
 
-const version = "0.3.1"
+const version = "0.4.0"
 
 var configFile = flag.String("f", "etc/gateway.yaml", "the config file")
 
@@ -84,16 +85,32 @@ func main() {
 	)
 	plane.Obs = store
 	plane.Instance = instance
-	// A2：server 注销/摘除时清理存量上游会话。
-	reg.SetOnRemove(plane.Store.CloseUpstream)
+	// 摘除实例时只清理绑定该实例的上游会话。
+	reg.SetOnRemove(plane.Store.CloseUpstreamInstance)
 	// A3：下游会话 idle 过期清扫（默认 30min）。
 	plane.Store.StartSweeper(time.Duration(c.SessionIdleMin)*time.Minute, time.Minute)
 	// A4：优雅停机时回收全部会话。
 	defer plane.Store.CloseAll()
 
+	// 全局会话目录：仅元数据入 etcd，连接仍归 owner 实例。
+	dirCtx, cancelDir := context.WithTimeout(ctx, 5*time.Second)
+	sessionDirectory := sessiondir.New(dirCtx, etcdCli, "/mcp-gateway/session-directory", instance, 30)
+	cancelDir()
+	defer sessionDirectory.Close()
+	plane.Store.SetHooks(mcpplane.SessionHooks{
+		OnCreate: func(v mcpplane.SessionView) {
+			sessionDirectory.Publish(sessiondir.Entry{ID: v.ID, Scope: v.Scope, CreatedAt: v.CreatedAt, LastActive: v.LastActive, Upstreams: v.Upstreams})
+		},
+		OnUpdate: func(v mcpplane.SessionView) {
+			sessionDirectory.Publish(sessiondir.Entry{ID: v.ID, Scope: v.Scope, CreatedAt: v.CreatedAt, LastActive: v.LastActive, Upstreams: v.Upstreams})
+		},
+		OnDelete: sessionDirectory.Unpublish,
+	})
+
 	admin := mcpplane.NewAdmin(reg, mgr, c.RegisterToken, 5*time.Second)
 	admin.Obs = store
 	admin.Instance = instance
+	admin.Sessions = plane.Store
 
 	api, err := apiplane.New(c.RoutesFile, time.Duration(c.Timeouts.ApiProxySec)*time.Second)
 	if err != nil {
@@ -114,6 +131,7 @@ func main() {
 		Store:     store,
 		APIPlane:  api,
 		Discovery: apiDiscovery,
+		Directory: sessionDirectory,
 		Instance:  instance,
 		Version:   version,
 		StartedAt: time.Now(),
@@ -134,6 +152,10 @@ func main() {
 	server.AddRoutes(plane.Routes())
 	server.AddRoutes(admin.AdminRoutes())
 	server.AddRoutes(consoleAPI.Routes())
+	server.AddRoute(rest.Route{Method: http.MethodGet, Path: "/healthz", Handler: func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}})
 
 	defer server.Stop()
 	server.Start()

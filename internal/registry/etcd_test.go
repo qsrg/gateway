@@ -62,9 +62,9 @@ func TestEtcdIntegration(t *testing.T) {
 
 	var mu sync.Mutex
 	var removed []string
-	reg.SetOnRemove(func(name string) {
+	reg.SetOnRemove(func(name, instanceID string) {
 		mu.Lock()
-		removed = append(removed, name)
+		removed = append(removed, name+"/"+instanceID)
 		mu.Unlock()
 	})
 
@@ -80,12 +80,12 @@ func TestEtcdIntegration(t *testing.T) {
 	}
 
 	// 注册 → watch 传播 → Exists/LastSeen。
-	info := ServerInfo{Name: "it1", URL: "http://127.0.0.1:1"}
+	info := ServerInfo{Name: "it1", InstanceID: "i1", URL: "http://127.0.0.1:1"}
 	if err := reg.Register(ctx, info); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(func() bool { return reg.Exists("it1") }, "register propagated via watch")
-	if _, ok := reg.LastSeen("it1"); !ok {
+	if _, ok := reg.LastSeen("it1", "i1"); !ok {
 		t.Fatal("LastSeen not tracked after register")
 	}
 
@@ -95,7 +95,7 @@ func TestEtcdIntegration(t *testing.T) {
 	}
 	waitFor(func() bool { return !reg.Exists("it1") }, "deregister propagated")
 	mu.Lock()
-	if len(removed) != 1 || removed[0] != "it1" {
+	if len(removed) != 1 || removed[0] != "it1/i1" {
 		t.Fatalf("onRemove = %v, want [it1]", removed)
 	}
 	mu.Unlock()

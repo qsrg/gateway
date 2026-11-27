@@ -20,6 +20,7 @@ import (
 	"gateway/internal/mcpplane"
 	"gateway/internal/obs"
 	"gateway/internal/registry"
+	"gateway/internal/sessiondir"
 )
 
 // API 是控制台后端。所有写操作复用 mcpplane.Admin 的核心逻辑（Do*），不带 token。
@@ -31,6 +32,7 @@ type API struct {
 	Store     obs.Store
 	APIPlane  *apiplane.Plane
 	Discovery *discovery.Registry
+	Directory *sessiondir.Directory
 	Instance  string
 	Version   string
 	StartedAt time.Time
@@ -54,13 +56,17 @@ func (a *API) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	if a.Discovery != nil {
 		apiServices = len(a.Discovery.Services())
 	}
+	sessionCount := len(a.Sessions.List())
+	if a.Directory != nil {
+		sessionCount = len(a.Directory.List())
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"instance":       a.Instance,
 		"version":        a.Version,
 		"startedAt":      a.StartedAt,
 		"uptimeSec":      int(time.Since(a.StartedAt).Seconds()),
 		"servers":        len(a.Reg.Snapshot()),
-		"sessions":       len(a.Sessions.List()),
+		"sessions":       sessionCount,
 		"apiServices":    apiServices,
 		"droppedCalls":   a.Store.DroppedCalls(),
 		"flushFailures":  flushFailures,
@@ -68,41 +74,53 @@ func (a *API) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-type serverView struct {
-	Name        string            `json:"name"`
+type serverInstanceView struct {
+	InstanceID  string            `json:"instanceId"`
 	URL         string            `json:"url"`
 	AuthHeaders map[string]string `json:"authHeaders,omitempty"`
 	LastSeen    *time.Time        `json:"lastSeen"`
 }
 
+type serverView struct {
+	Name      string               `json:"name"`
+	Instances []serverInstanceView `json:"instances"`
+}
+
 // HandleServers GET /_console/api/servers
-// authHeaders 的值打码（控制台不应泄露上游凭证）。
+// 返回服务/实例二维视图；authHeaders 的值打码。
 func (a *API) HandleServers(w http.ResponseWriter, r *http.Request) {
 	snap := a.Reg.Snapshot()
 	out := make([]serverView, 0, len(snap))
-	for name, info := range snap {
-		v := serverView{Name: name, URL: info.URL}
-		if len(info.AuthHeaders) > 0 {
-			v.AuthHeaders = make(map[string]string, len(info.AuthHeaders))
-			for k := range info.AuthHeaders {
-				v.AuthHeaders[k] = "***"
+	for name, infos := range snap {
+		view := serverView{Name: name, Instances: make([]serverInstanceView, 0, len(infos))}
+		for _, info := range infos {
+			inst := serverInstanceView{InstanceID: info.InstanceID, URL: info.URL}
+			if len(info.AuthHeaders) > 0 {
+				inst.AuthHeaders = make(map[string]string, len(info.AuthHeaders))
+				for k := range info.AuthHeaders {
+					inst.AuthHeaders[k] = "***"
+				}
 			}
+			if ts, ok := a.Reg.LastSeen(name, info.InstanceID); ok {
+				inst.LastSeen = &ts
+			}
+			view.Instances = append(view.Instances, inst)
 		}
-		if t, ok := a.Reg.LastSeen(name); ok {
-			v.LastSeen = &t
-		}
-		out = append(out, v)
+		out = append(out, view)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	writeJSON(w, http.StatusOK, out)
 }
 
 // HandleServerTools GET /_console/api/servers/{name}/tools
 func (a *API) HandleServerTools(w http.ResponseWriter, r *http.Request, name string) {
-	info, ok := a.Reg.Snapshot()[name]
-	if !ok {
+	instances := a.Reg.Snapshot()[name]
+	if len(instances) == 0 {
 		writeErr(w, http.StatusNotFound, "mcp server not registered: "+name)
 		return
 	}
+	// 同服务副本应提供相同工具集；任选一个健康注册实例探测即可。
+	info := instances[0]
 	tools, err := a.Mgr.ListAllTools(r.Context(), info, 5*time.Second)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "cannot list tools of "+name+": "+err.Error())
@@ -136,13 +154,29 @@ func (a *API) HandleDeregister(w http.ResponseWriter, r *http.Request, name stri
 	writeJSON(w, status, body)
 }
 
+// HandleDeregisterInstance DELETE /_console/api/servers/{name}/{instance}
+func (a *API) HandleDeregisterInstance(w http.ResponseWriter, r *http.Request, name, instanceID string) {
+	status, body := a.Admin.DoDeregisterInstance(r.Context(), obs.ClientIP(r), name, instanceID)
+	writeJSON(w, status, body)
+}
+
 // HandleSessions GET /_console/api/sessions
+// 配置目录后返回全局会话；无目录时保留当前实例列表。
 func (a *API) HandleSessions(w http.ResponseWriter, r *http.Request) {
+	if a.Directory != nil {
+		writeJSON(w, http.StatusOK, a.Directory.List())
+		return
+	}
 	writeJSON(w, http.StatusOK, a.Sessions.List())
 }
 
 // HandleKickSession DELETE /_console/api/sessions/{id}
+// 前置 LB 通过同一会话头把请求定位到 owner；目录只负责展示，不负责转发。
 func (a *API) HandleKickSession(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Header.Get("Mcp-Session-Id") != id {
+		writeErr(w, http.StatusBadRequest, "Mcp-Session-Id header must match path session id")
+		return
+	}
 	if !a.Sessions.Delete(id) {
 		writeErr(w, http.StatusNotFound, "session not found: "+id)
 		return

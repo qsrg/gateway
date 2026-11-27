@@ -19,6 +19,7 @@ import (
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:19001", "listen address")
+	tag := flag.String("tag", "", "optional instance tag included in echo response")
 	flag.Parse()
 
 	srv := mcp.NewServer(&mcp.Implementation{Name: "demo", Version: "0.1.0"}, nil)
@@ -33,7 +34,7 @@ func main() {
 			return nil, err
 		}
 		return &mcp.CallToolResult{
-			Content: []mcp.Content{&mcp.TextContent{Text: "echo: " + args.Message}},
+			Content: []mcp.Content{&mcp.TextContent{Text: "echo: " + args.Message + *tag}},
 		}, nil
 	})
 

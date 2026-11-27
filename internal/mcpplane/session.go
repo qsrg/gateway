@@ -1,10 +1,15 @@
 package mcpplane
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"maps"
+	"sort"
 	"sync"
 	"time"
 
@@ -13,21 +18,23 @@ import (
 	"gateway/internal/registry"
 )
 
-// 生命周期错误：会话已关闭或建连被清理动作作废。
-// withUpstream 对这两类错误不重试（不与清理动作对抗）。
 var (
 	errSessionClosed       = errors.New("mcp session closed")
 	errUpstreamInvalidated = errors.New("upstream connect invalidated by cleanup")
+	errNoMCPInstance       = errors.New("no registered mcp instance")
 )
 
-// isLifecycleErr 会话关闭/建连被清理作废的错误：不应触发自愈重连。
 func isLifecycleErr(err error) bool {
 	return errors.Is(err, errSessionClosed) || errors.Is(err, errUpstreamInvalidated)
 }
 
-// agentSession 是一个下游（Agent）会话。
-// scope 为空表示聚合端点（/mcp）上的会话；非空表示直连端点（/mcp/{server}）上的会话。
-// 上游会话按需惰性建立（设计共识 Q4），网关重启后会话全部失效。
+// upstreamBinding 把下游会话中的一个 MCP 服务固定到具体实例。
+type upstreamBinding struct {
+	instanceID string
+	info       registry.ServerInfo
+	cs         *mcp.ClientSession
+}
+
 type agentSession struct {
 	id         string
 	scope      string
@@ -35,21 +42,27 @@ type agentSession struct {
 	lastActive time.Time
 
 	mu         sync.Mutex
-	upstreams  map[string]*mcp.ClientSession
+	upstreams  map[string]*upstreamBinding
 	connecting map[string]*connectCall
-	gens       map[string]uint64 // 每个 server 的失效代际：invalidate 时递增，使进行中的握手作废
-	closed     bool              // 会话已关闭（Delete/CloseAll/close）：不再接受任何新建连发布
-	inFlight   int               // 在途请求数（A3/评审#6：清扫时跳过有在途请求的会话）
+	gens       map[string]uint64
+	closed     bool
+	inFlight   int
+	hooks      *SessionHooks
 }
 
-// connectCall 是 single-flight 建连占位：同一（会话, server）同时只有一个建连进行，
-// 等待者不持锁、不重复建连，直接共享结果。
-// gen 记录发起时的失效代际；握手完成时代际已变化或会话已关闭，则结果不得发布。
+// SessionHooks 把会话创建/更新/删除同步到全局目录；不包含任何网络状态外置。
+type SessionHooks struct {
+	OnCreate func(SessionView)
+	OnUpdate func(SessionView)
+	OnDelete func(sessionID string)
+}
+
 type connectCall struct {
-	done chan struct{}
-	cs   *mcp.ClientSession
-	err  error
-	gen  uint64
+	done       chan struct{}
+	cs         *mcp.ClientSession
+	err        error
+	gen        uint64
+	instanceID string
 }
 
 func (s *agentSession) touch() {
@@ -58,18 +71,74 @@ func (s *agentSession) touch() {
 	s.mu.Unlock()
 }
 
-// upstream 获取或建立上游会话。建连与关闭都在锁外执行：
-// 锁只保护 map 读写，避免死 server 的慢握手阻塞同会话其他 server 的调用（评审 #1）。
-// 握手完成时若会话已关闭或该 server 已被清理（代际变化），新建连接直接关闭、不发布（评审 Critical）。
+func sessionView(s *agentSession) SessionView {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return SessionView{ID: s.id, Scope: s.scope, CreatedAt: s.createdAt, LastActive: s.lastActive, Upstreams: len(s.upstreams)}
+}
+
+func (s *agentSession) notifyUpdate() {
+	if s.hooks != nil && s.hooks.OnUpdate != nil {
+		s.hooks.OnUpdate(sessionView(s))
+	}
+}
+
+// selectInstance 使用 Rendezvous 哈希：实例上下线只影响受影响绑定，不做全局重排。
+func selectInstance(sessionID, service string, instances []registry.ServerInfo) (registry.ServerInfo, bool) {
+	if len(instances) == 0 {
+		return registry.ServerInfo{}, false
+	}
+	sorted := append([]registry.ServerInfo(nil), instances...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].InstanceID < sorted[j].InstanceID })
+	var selected registry.ServerInfo
+	var best []byte
+	for _, info := range sorted {
+		score := sha256.Sum256([]byte(sessionID + "\x00" + service + "\x00" + info.InstanceID))
+		if best == nil || bytes.Compare(score[:], best) > 0 {
+			selected, best = info, score[:]
+		}
+	}
+	return selected, true
+}
+
+// upstreamForService 按当前会话选择并绑定一个上游实例。
+func (s *agentSession) upstreamForService(ctx context.Context, service string, instances []registry.ServerInfo, mgr *UpstreamManager) (*mcp.ClientSession, error) {
+	// 注册表已摘除当前绑定实例时，不等到 onRemove 才失效。
+	if bound := s.binding(service); bound != nil && !containsInstance(instances, bound.info) {
+		s.invalidateUpstreamInstance(service, bound.instanceID)
+	}
+	info, ok := selectInstance(s.id, service, instances)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", errNoMCPInstance, service)
+	}
+	return s.upstream(ctx, info, mgr)
+}
+
+func containsInstance(instances []registry.ServerInfo, expected registry.ServerInfo) bool {
+	for _, info := range instances {
+		if info.InstanceID == expected.InstanceID && info.URL == expected.URL && maps.Equal(info.AuthHeaders, expected.AuthHeaders) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *agentSession) binding(service string) *upstreamBinding {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.upstreams[service]
+}
+
+// upstream 获取或建立到指定实例的上游会话。建连与关闭在锁外执行。
 func (s *agentSession) upstream(ctx context.Context, info registry.ServerInfo, mgr *UpstreamManager) (*mcp.ClientSession, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return nil, errSessionClosed
 	}
-	if cs, ok := s.upstreams[info.Name]; ok {
+	if binding, ok := s.upstreams[info.Name]; ok {
 		s.mu.Unlock()
-		return cs, nil
+		return binding.cs, nil
 	}
 	if call, ok := s.connecting[info.Name]; ok {
 		s.mu.Unlock()
@@ -80,10 +149,7 @@ func (s *agentSession) upstream(ctx context.Context, info registry.ServerInfo, m
 			return nil, ctx.Err()
 		}
 	}
-	if s.gens == nil {
-		s.gens = make(map[string]uint64)
-	}
-	call := &connectCall{done: make(chan struct{}), gen: s.gens[info.Name]}
+	call := &connectCall{done: make(chan struct{}), gen: s.gens[info.Name], instanceID: info.InstanceID}
 	if s.connecting == nil {
 		s.connecting = make(map[string]*connectCall)
 	}
@@ -95,7 +161,6 @@ func (s *agentSession) upstream(ctx context.Context, info registry.ServerInfo, m
 	s.mu.Lock()
 	stale := s.closed || s.gens[info.Name] != call.gen
 	if stale && err == nil {
-		// 清理发生在握手期间：作废本次结果，防止复活已清理的上游会话。
 		if s.closed {
 			err = errSessionClosed
 		} else {
@@ -106,42 +171,61 @@ func (s *agentSession) upstream(ctx context.Context, info registry.ServerInfo, m
 	if stale {
 		call.cs = nil
 	} else if err == nil {
-		s.upstreams[info.Name] = cs
+		s.upstreams[info.Name] = &upstreamBinding{instanceID: info.InstanceID, info: info, cs: cs}
 	}
 	delete(s.connecting, info.Name)
 	close(call.done)
 	s.mu.Unlock()
 
 	if stale && cs != nil {
-		_ = cs.Close() // 锁外关闭不得发布的新建连接
+		_ = cs.Close()
 	}
 	if stale {
 		return nil, err
 	}
+	if err == nil {
+		s.notifyUpdate()
+	}
 	return cs, err
 }
 
-// invalidateUpstream 丢弃并关闭某个上游会话（A1 会话自愈/A2 注销清理）。
-// 同时递增代际，使该 server 进行中的握手在完成后被丢弃（评审 Critical）。
-// 下次用到时会以新代际重建。Close 在锁外执行（可能阻塞网络）。
+// invalidateUpstream 用于会话自愈：丢弃该服务当前绑定并递增代际。
 func (s *agentSession) invalidateUpstream(name string) {
 	s.mu.Lock()
-	if s.gens == nil {
-		s.gens = make(map[string]uint64)
-	}
 	s.gens[name]++
-	cs, ok := s.upstreams[name]
+	binding, ok := s.upstreams[name]
 	if ok {
 		delete(s.upstreams, name)
 	}
 	s.mu.Unlock()
 	if ok {
-		_ = cs.Close()
+		_ = binding.cs.Close()
+		s.notifyUpdate()
 	}
 }
 
-// beginRequest/endRequest 标记在途请求：sweeper 跳过有在途请求的会话（评审 #6），
-// 避免长调用被 idle 清扫误杀。
+// invalidateUpstreamInstance 仅清理绑定指定实例的会话；进行中的同实例握手也作废。
+func (s *agentSession) invalidateUpstreamInstance(name, instanceID string) {
+	s.mu.Lock()
+	binding, bound := s.upstreams[name]
+	_, connecting := s.connecting[name]
+	shouldInvalidate := (bound && binding.instanceID == instanceID) ||
+		(connecting && s.connecting[name].instanceID == instanceID)
+	if !shouldInvalidate {
+		s.mu.Unlock()
+		return
+	}
+	s.gens[name]++
+	if bound {
+		delete(s.upstreams, name)
+	}
+	s.mu.Unlock()
+	if bound {
+		_ = binding.cs.Close()
+		s.notifyUpdate()
+	}
+}
+
 func (s *agentSession) beginRequest() {
 	s.mu.Lock()
 	s.inFlight++
@@ -170,44 +254,67 @@ func (s *agentSession) idleFor(now time.Time) time.Duration {
 
 func (s *agentSession) close() {
 	s.mu.Lock()
-	s.closed = true // 之后任何进行中的握手都不得再发布（评审 Critical）
-	sessions := make([]*mcp.ClientSession, 0, len(s.upstreams))
-	for name, cs := range s.upstreams {
-		sessions = append(sessions, cs)
+	s.closed = true
+	bindings := make([]*upstreamBinding, 0, len(s.upstreams))
+	for name, binding := range s.upstreams {
+		bindings = append(bindings, binding)
 		delete(s.upstreams, name)
 	}
 	s.mu.Unlock()
-	for _, cs := range sessions {
-		_ = cs.Close()
+	for _, binding := range bindings {
+		_ = binding.cs.Close()
 	}
 }
 
-// SessionStore 保存下游会话。MVP 单实例，映射放内存（设计共识 Q4）。
+// SessionStore 保存本网关实例的下游会话。
 type SessionStore struct {
-	mu sync.RWMutex
-	m  map[string]*agentSession
+	mu    sync.RWMutex
+	m     map[string]*agentSession
+	hooks SessionHooks
 }
 
 func NewSessionStore() *SessionStore {
 	return &SessionStore{m: make(map[string]*agentSession)}
 }
 
-func (st *SessionStore) Create(scope string) *agentSession {
+func (st *SessionStore) SetHooks(hooks SessionHooks) {
+	st.mu.Lock()
+	st.hooks = hooks
+	st.mu.Unlock()
+}
+
+func (st *SessionStore) Create(scope string, seed ...string) *agentSession {
 	buf := make([]byte, 16)
 	_, _ = rand.Read(buf)
+	randomID := hex.EncodeToString(buf)
+	id := randomID
+	// 前置 LB 在 initialize 时传入与本次哈希相同的 seed，保证后续 Mcp-Session-Id 仍命中该实例。
+	if len(seed) > 0 && len(seed[0]) == 32 {
+		if _, err := hex.DecodeString(seed[0]); err == nil {
+			id = seed[0]
+		}
+	}
 	now := time.Now()
 	s := &agentSession{
-		id:         hex.EncodeToString(buf),
+		id:         id,
 		scope:      scope,
 		createdAt:  now,
 		lastActive: now,
-		upstreams:  make(map[string]*mcp.ClientSession),
+		upstreams:  make(map[string]*upstreamBinding),
 		connecting: make(map[string]*connectCall),
 		gens:       make(map[string]uint64),
+		hooks:      &st.hooks,
 	}
 	st.mu.Lock()
+	if _, exists := st.m[id]; exists {
+		id = randomID // 重复 seed 不覆盖旧会话
+	}
+	s.id = id
 	st.m[s.id] = s
 	st.mu.Unlock()
+	if st.hooks.OnCreate != nil {
+		st.hooks.OnCreate(sessionView(s))
+	}
 	return s
 }
 
@@ -230,12 +337,15 @@ func (st *SessionStore) Delete(id string) bool {
 	st.mu.Unlock()
 	if ok {
 		s.close()
+		if st.hooks.OnDelete != nil {
+			st.hooks.OnDelete(id)
+		}
 	}
 	return ok
 }
 
-// CloseUpstream 关闭所有下游会话中指向某 server 的上游连接（A2：注销/摘除时调用）。
-func (st *SessionStore) CloseUpstream(name string) {
+// CloseUpstreamInstance 只清理绑定被摘除实例的会话。
+func (st *SessionStore) CloseUpstreamInstance(name, instanceID string) {
 	st.mu.RLock()
 	sessions := make([]*agentSession, 0, len(st.m))
 	for _, s := range st.m {
@@ -243,12 +353,10 @@ func (st *SessionStore) CloseUpstream(name string) {
 	}
 	st.mu.RUnlock()
 	for _, s := range sessions {
-		s.invalidateUpstream(name)
+		s.invalidateUpstreamInstance(name, instanceID)
 	}
 }
 
-// StartSweeper 周期清扫 idle 超时的下游会话（A3），过期即关闭并回收上游连接。
-// 有在途请求的会话跳过（评审 #6）。
 func (st *SessionStore) StartSweeper(ttl, interval time.Duration) {
 	go func() {
 		for now := range time.Tick(interval) {
@@ -266,12 +374,14 @@ func (st *SessionStore) StartSweeper(ttl, interval time.Duration) {
 			st.mu.Unlock()
 			for _, s := range expired {
 				s.close()
+				if st.hooks.OnDelete != nil {
+					st.hooks.OnDelete(s.id)
+				}
 			}
 		}
 	}()
 }
 
-// CloseAll 关闭全部下游会话（A4：优雅停机时调用）。
 func (st *SessionStore) CloseAll() {
 	st.mu.Lock()
 	sessions := make([]*agentSession, 0, len(st.m))
@@ -282,19 +392,22 @@ func (st *SessionStore) CloseAll() {
 	st.mu.Unlock()
 	for _, s := range sessions {
 		s.close()
+		if st.hooks.OnDelete != nil {
+			st.hooks.OnDelete(s.id)
+		}
 	}
 }
 
 // SessionView 是控制台会话列表的只读视图。
 type SessionView struct {
-	ID         string    `json:"id"`
-	Scope      string    `json:"scope"` // 空 = 聚合端点
-	CreatedAt  time.Time `json:"createdAt"`
-	LastActive time.Time `json:"lastActive"`
-	Upstreams  int       `json:"upstreams"`
+	ID            string    `json:"id"`
+	Scope         string    `json:"scope"`
+	CreatedAt     time.Time `json:"createdAt"`
+	LastActive    time.Time `json:"lastActive"`
+	Upstreams     int       `json:"upstreams"`
+	OwnerInstance string    `json:"ownerInstance,omitempty"`
 }
 
-// List 返回当前活跃会话列表（按创建时间倒序）。
 func (st *SessionStore) List() []SessionView {
 	st.mu.RLock()
 	defer st.mu.RUnlock()

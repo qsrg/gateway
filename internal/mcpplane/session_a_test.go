@@ -83,7 +83,7 @@ func TestCloseUpstreamOnRemove(t *testing.T) {
 	p, reg, _ := newTestPlane(t)
 	alpha := startUpstream(t, "alpha", "alpha: ")
 	_ = reg.Register(context.Background(), alpha)
-	reg.SetOnRemove(p.Store.CloseUpstream)
+	reg.SetOnRemove(p.Store.CloseUpstreamInstance)
 
 	_, hdr, _ := callRPC(t, p, "", "", "initialize", map[string]any{"protocolVersion": "2025-06-18"})
 	sid := hdr.Get("Mcp-Session-Id")

@@ -83,7 +83,11 @@ func TestServersMaskAuthHeaders(t *testing.T) {
 	if len(out) != 1 {
 		t.Fatalf("servers len = %d", len(out))
 	}
-	headers := out[0]["authHeaders"].(map[string]any)
+	instances := out[0]["instances"].([]any)
+	if len(instances) != 1 {
+		t.Fatalf("instances = %v", instances)
+	}
+	headers := instances[0].(map[string]any)["authHeaders"].(map[string]any)
 	if headers["Authorization"] != "***" {
 		t.Fatalf("authHeaders not masked: %v", headers)
 	}
@@ -102,6 +106,7 @@ func TestSessionsKick(t *testing.T) {
 	sid := out[0]["id"].(string)
 
 	req := httptest.NewRequest(http.MethodDelete, "/_console/api/sessions/"+sid, nil)
+	req.Header.Set("Mcp-Session-Id", sid)
 	rec := httptest.NewRecorder()
 	a.HandleKickSession(rec, req, sid)
 	if rec.Code != 200 {
@@ -112,6 +117,8 @@ func TestSessionsKick(t *testing.T) {
 	}
 
 	// 不存在的会话 → 404
+	req = httptest.NewRequest(http.MethodDelete, "/_console/api/sessions/nope", nil)
+	req.Header.Set("Mcp-Session-Id", "nope")
 	rec = httptest.NewRecorder()
 	a.HandleKickSession(rec, req, "nope")
 	if rec.Code != 404 {

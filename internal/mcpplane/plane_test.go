@@ -42,7 +42,7 @@ func startUpstream(t *testing.T, name, echoPrefix string) registry.ServerInfo {
 	})
 	ts := httptest.NewServer(h)
 	t.Cleanup(ts.Close)
-	return registry.ServerInfo{Name: name, URL: ts.URL}
+	return registry.ServerInfo{Name: name, InstanceID: name + "-1", URL: ts.URL}
 }
 
 func newTestPlane(t *testing.T) (*Plane, *registry.Memory, *UpstreamManager) {
@@ -345,7 +345,7 @@ func TestAdminRegisterFlow(t *testing.T) {
 	}
 
 	// 不可达 → 502
-	if code, _ = doPost("/_admin/mcp-servers", "secret", registry.ServerInfo{Name: "far", URL: "http://127.0.0.1:1"}); code != 502 {
+	if code, _ = doPost("/_admin/mcp-servers", "secret", registry.ServerInfo{Name: "far", InstanceID: "far-1", URL: "http://127.0.0.1:1"}); code != 502 {
 		t.Fatalf("unreachable: %d", code)
 	}
 

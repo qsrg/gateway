@@ -14,19 +14,19 @@ import (
 	"gateway/internal/registry"
 )
 
-// Admin 是 MCP Server 动态注册的管理逻辑（ADR-0002）。
-// 两个入口共用同一套逻辑：/_admin（机器，X-Register-Token）与控制台（/_console/api，免鉴权）。
+// Admin 是 MCP 服务实例注册的管理逻辑。/_admin 与控制台共用 Do* 实现。
 type Admin struct {
 	Reg          registry.Registry
 	Mgr          *UpstreamManager
 	Token        string
-	ProbeTimeout time.Duration // 注册时工具冲突检查的探测超时
-	Obs          obs.Store     // 审计；nil 时跳过
+	ProbeTimeout time.Duration
+	Obs          obs.Store
 	Instance     string
+	Sessions     *SessionStore
 }
 
 func (a *Admin) authorized(r *http.Request) bool {
-	const fake = "not-a-real-token" // 保证比较长度不泄露
+	const fake = "not-a-real-token"
 	got := r.Header.Get("X-Register-Token")
 	if got == "" {
 		got = fake
@@ -51,34 +51,32 @@ func (a *Admin) writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// validateInfo 校验注册体：名称字符集、URL scheme。
 func validateInfo(info registry.ServerInfo) error {
 	if err := registry.ValidateName(info.Name); err != nil {
+		return err
+	}
+	if err := registry.ValidateInstanceID(info.InstanceID); err != nil {
 		return err
 	}
 	u, err := url.Parse(info.URL)
 	if err != nil {
 		return fmt.Errorf("invalid url: %v", err)
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("url scheme must be http or https, got %q", u.Scheme)
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("url must be absolute http(s)://host:port")
 	}
 	return nil
+}
+
+func instanceTarget(info registry.ServerInfo) string {
+	return info.Name + "/" + info.InstanceID
 }
 
 func (a *Admin) audit(action, sourceIP, target, detail string, ok bool, cause error) {
 	if a.Obs == nil {
 		return
 	}
-	rec := obs.AuditRecord{
-		CreatedAt: time.Now(),
-		Instance:  a.Instance,
-		SourceIP:  sourceIP,
-		Action:    action,
-		Target:    target,
-		Detail:    detail,
-		OK:        ok,
-	}
+	rec := obs.AuditRecord{CreatedAt: time.Now(), Instance: a.Instance, SourceIP: sourceIP, Action: action, Target: target, Detail: detail, OK: ok}
 	if cause != nil {
 		rec.Error = cause.Error()
 	}
@@ -91,72 +89,75 @@ func fail(status int, msg string) (int, map[string]any) {
 	return status, map[string]any{"error": msg}
 }
 
-// DoRegister 执行注册（无鉴权检查，两个入口共用）。
-// 校验：名称唯一（同名 409）；新 server 可达且能完成 MCP 握手（502）。
-// A6：不再做全量工具冲突 fanout——命名空间下不同 server 名的工具全名天然不冲突。
+// DoRegister 注册一个实例；同服务其他实例不冲突，同实例重复注册返回 409。
 func (a *Admin) DoRegister(ctx context.Context, sourceIP string, info registry.ServerInfo) (int, map[string]any) {
 	if err := validateInfo(info); err != nil {
 		return fail(http.StatusBadRequest, err.Error())
 	}
-	if a.Reg.Exists(info.Name) {
-		return fail(http.StatusConflict, "mcp server already registered: "+info.Name)
+	if a.Reg.InstanceExists(info.Name, info.InstanceID) {
+		return fail(http.StatusConflict, "mcp instance already registered: "+instanceTarget(info))
 	}
-
 	if _, err := a.Mgr.ListAllTools(ctx, info, a.ProbeTimeout); err != nil {
-		a.audit("register", sourceIP, info.Name, info.URL, false, err)
-		return fail(http.StatusBadGateway, "cannot reach mcp server "+info.Name+": "+err.Error())
+		a.audit("register", sourceIP, instanceTarget(info), info.URL, false, err)
+		return fail(http.StatusBadGateway, "cannot reach mcp instance "+instanceTarget(info)+": "+err.Error())
 	}
-
 	if err := a.Reg.Register(ctx, info); err != nil {
-		a.audit("register", sourceIP, info.Name, info.URL, false, err)
+		a.audit("register", sourceIP, instanceTarget(info), info.URL, false, err)
 		return fail(http.StatusInternalServerError, "register failed: "+err.Error())
 	}
-	logx.Infof("[admin] mcp server registered: %s -> %s", info.Name, info.URL)
-	a.audit("register", sourceIP, info.Name, info.URL, true, nil)
-	return http.StatusCreated, map[string]any{"ok": true, "name": info.Name}
+	logx.Infof("[admin] mcp instance registered: %s -> %s", instanceTarget(info), info.URL)
+	a.audit("register", sourceIP, instanceTarget(info), info.URL, true, nil)
+	return http.StatusCreated, map[string]any{"ok": true, "name": info.Name, "instanceId": info.InstanceID}
 }
 
-// DoDeregister 执行注销（无鉴权检查，两个入口共用）。
+// DoDeregister 注销服务全部实例。
 func (a *Admin) DoDeregister(ctx context.Context, sourceIP, name string) (int, map[string]any) {
 	if !a.Reg.Exists(name) {
 		return fail(http.StatusNotFound, "mcp server not registered: "+name)
 	}
 	if err := a.Reg.Deregister(ctx, name); err != nil {
-		a.audit("deregister", sourceIP, name, "", false, err)
+		a.audit("deregister", sourceIP, name, "all instances", false, err)
 		return fail(http.StatusInternalServerError, "deregister failed: "+err.Error())
 	}
-	logx.Infof("[admin] mcp server deregistered: %s", name)
-	a.audit("deregister", sourceIP, name, "", true, nil)
+	a.audit("deregister", sourceIP, name, "all instances", true, nil)
 	return http.StatusOK, map[string]any{"ok": true}
 }
 
-// DoHeartbeat 执行心跳（无鉴权检查）：重放注册体（幂等 upsert，刷新 lease）。
-// lease 过期后心跳重建注册会留下 heartbeat_recover 审计；正常续约不记审计（避免刷屏）。
+// DoDeregisterInstance 只注销指定实例。
+func (a *Admin) DoDeregisterInstance(ctx context.Context, sourceIP, name, instanceID string) (int, map[string]any) {
+	if !a.Reg.InstanceExists(name, instanceID) {
+		return fail(http.StatusNotFound, "mcp instance not registered: "+name+"/"+instanceID)
+	}
+	target := name + "/" + instanceID
+	if err := a.Reg.DeregisterInstance(ctx, name, instanceID); err != nil {
+		a.audit("deregister", sourceIP, target, "", false, err)
+		return fail(http.StatusInternalServerError, "deregister failed: "+err.Error())
+	}
+	a.audit("deregister", sourceIP, target, "", true, nil)
+	return http.StatusOK, map[string]any{"ok": true}
+}
+
+// DoHeartbeat 刷新指定实例 lease；过期后重建会留下恢复审计，正常续约不刷屏。
 func (a *Admin) DoHeartbeat(ctx context.Context, sourceIP string, info registry.ServerInfo) (int, map[string]any) {
 	if err := validateInfo(info); err != nil {
 		return fail(http.StatusBadRequest, err.Error())
 	}
-	recovering := !a.Reg.Exists(info.Name)
+	recovering := !a.Reg.InstanceExists(info.Name, info.InstanceID)
 	if err := a.Reg.Register(ctx, info); err != nil {
 		return fail(http.StatusInternalServerError, "heartbeat failed: "+err.Error())
 	}
 	if recovering {
-		logx.Infof("[admin] mcp server recovered by heartbeat: %s", info.Name)
-		a.audit("heartbeat_recover", sourceIP, info.Name, info.URL, true, nil)
+		a.audit("heartbeat_recover", sourceIP, instanceTarget(info), info.URL, true, nil)
 	}
 	return http.StatusOK, map[string]any{"ok": true}
 }
 
-// decodeInfo 解析并限制注册体大小。
 func decodeInfo(w http.ResponseWriter, r *http.Request) (registry.ServerInfo, error) {
 	var info registry.ServerInfo
 	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&info)
 	return info, err
 }
 
-// ---- /_admin 入口（机器通道，token 鉴权）----
-
-// HandleRegister POST /_admin/mcp-servers
 func (a *Admin) HandleRegister(w http.ResponseWriter, r *http.Request) {
 	if !a.authorized(r) {
 		a.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid register token"})
@@ -171,7 +172,6 @@ func (a *Admin) HandleRegister(w http.ResponseWriter, r *http.Request) {
 	a.writeJSON(w, status, body)
 }
 
-// HandleDeregister DELETE /_admin/mcp-servers/{server}
 func (a *Admin) HandleDeregister(w http.ResponseWriter, r *http.Request, name string) {
 	if !a.authorized(r) {
 		a.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid register token"})
@@ -181,7 +181,34 @@ func (a *Admin) HandleDeregister(w http.ResponseWriter, r *http.Request, name st
 	a.writeJSON(w, status, body)
 }
 
-// HandleHeartbeat POST /_admin/mcp-servers/{server}/heartbeat
+func (a *Admin) HandleDeregisterInstance(w http.ResponseWriter, r *http.Request, name, instanceID string) {
+	if !a.authorized(r) {
+		a.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid register token"})
+		return
+	}
+	status, body := a.DoDeregisterInstance(r.Context(), obs.ClientIP(r), name, instanceID)
+	a.writeJSON(w, status, body)
+}
+
+// HandleKickSession 关闭 owner 实例上的会话。路径与请求头必须携带同一会话 ID，
+// 让前置 LB 使用与 MCP 数据面相同的一致性哈希定位 owner。
+func (a *Admin) HandleKickSession(w http.ResponseWriter, r *http.Request, id string) {
+	if !a.authorized(r) {
+		a.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid register token"})
+		return
+	}
+	if r.Header.Get("Mcp-Session-Id") != id {
+		a.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Mcp-Session-Id header must match path session id"})
+		return
+	}
+	if a.Sessions == nil || !a.Sessions.Delete(id) {
+		a.writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found on owner instance"})
+		return
+	}
+	a.audit("session_kick", obs.ClientIP(r), id, "", true, nil)
+	a.writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (a *Admin) HandleHeartbeat(w http.ResponseWriter, r *http.Request, name string) {
 	if !a.authorized(r) {
 		a.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid register token"})

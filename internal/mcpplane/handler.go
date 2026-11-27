@@ -99,6 +99,7 @@ func writeRPC(w http.ResponseWriter, resp *wireResponse) {
 
 // scope 为空 = 聚合端点；非空 = 直连端点的 server 名。
 func (p *Plane) ServePost(w http.ResponseWriter, r *http.Request, scope string) {
+	w.Header().Set("X-Gateway-Instance", p.Instance)
 	ct := r.Header.Get("Content-Type")
 	if ct != "" && !strings.Contains(ct, "application/json") {
 		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
@@ -157,6 +158,7 @@ func (p *Plane) ServePost(w http.ResponseWriter, r *http.Request, scope string) 
 }
 
 func (p *Plane) ServeDelete(w http.ResponseWriter, r *http.Request, scope string) {
+	w.Header().Set("X-Gateway-Instance", p.Instance)
 	sid := r.Header.Get("Mcp-Session-Id")
 	sess, ok := p.Store.Get(sid)
 	if sid == "" || !ok || !scopeMatches(sess, scope) {
@@ -189,7 +191,7 @@ func (p *Plane) handleInitialize(w http.ResponseWriter, r *http.Request, req *wi
 	if !supportedProtocolVersions[version] {
 		version = latestProtocolVersion
 	}
-	sess := p.Store.Create(scope)
+	sess := p.Store.Create(scope, r.Header.Get("X-Gateway-Session-Seed"))
 	instructions := "MCP gateway (aggregation hub). Tool names are prefixed with the upstream server name using '__'."
 	if scope != "" {
 		instructions = "MCP gateway direct endpoint for server '" + scope + "'. Tools are unprefixed."
@@ -206,45 +208,51 @@ func (p *Plane) handleInitialize(w http.ResponseWriter, r *http.Request, req *wi
 
 func (p *Plane) handleToolsList(w http.ResponseWriter, r *http.Request, req *wireRequest, sess *agentSession, scope string) {
 	servers := p.Reg.Snapshot()
-	var infos []registry.ServerInfo
+	type serviceRef struct {
+		name      string
+		instances []registry.ServerInfo
+	}
+	var services []serviceRef
 	if scope == "" {
-		for _, info := range servers {
-			infos = append(infos, info)
+		for name, instances := range servers {
+			if len(instances) > 0 {
+				services = append(services, serviceRef{name: name, instances: instances})
+			}
 		}
 	} else {
-		info, ok := servers[scope]
-		if !ok {
+		instances := servers[scope]
+		if len(instances) == 0 {
 			writeErr(w, req.ID, errCodeGateway, "mcp server not registered: "+scope, nil)
 			return
 		}
-		infos = append(infos, info)
+		services = append(services, serviceRef{name: scope, instances: instances})
 	}
 
 	type serverTools struct {
 		name  string
 		tools []*mcp.Tool
 	}
-	results := make([]serverTools, len(infos))
+	results := make([]serverTools, len(services))
 	var wg sync.WaitGroup
-	for i, info := range infos {
+	for i, svc := range services {
 		wg.Add(1)
-		go func(i int, info registry.ServerInfo) {
+		go func(i int, svc serviceRef) {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(r.Context(), p.ToolsListTimeout)
 			defer cancel()
 			var tools []*mcp.Tool
-			// A1 自愈与 tools/call 共用 withUpstream；失败则该 server 本次列表缺席（设计共识 Q5）。
-			err := p.withUpstream(ctx, sess, info, func(cs *mcp.ClientSession) error {
+			// 每个服务只访问当前会话绑定的一个实例，不让副本重复贡献工具。
+			err := p.withUpstream(ctx, sess, svc.name, svc.instances, true, func(cs *mcp.ClientSession) error {
 				var err error
 				tools, err = listToolsPaged(ctx, cs)
 				return err
 			})
 			if err != nil {
-				logx.Errorf("[mcp] tools/list: list %s failed: %v", info.Name, err)
+				logx.Errorf("[mcp] tools/list: list %s failed: %v", svc.name, err)
 				return
 			}
-			results[i] = serverTools{name: info.Name, tools: tools}
-		}(i, info)
+			results[i] = serverTools{name: svc.name, tools: tools}
+		}(i, svc)
 	}
 	wg.Wait()
 
@@ -304,24 +312,23 @@ func (p *Plane) handleToolsCall(w http.ResponseWriter, r *http.Request, req *wir
 	}
 
 	servers := p.Reg.Snapshot()
-	var info registry.ServerInfo
+	var service string
+	var instances []registry.ServerInfo
 	var toolName string
 	if scope != "" {
-		var ok bool
-		info, ok = servers[scope]
-		if !ok {
+		instances = servers[scope]
+		if len(instances) == 0 {
 			callErr = "mcp server not registered: " + scope
 			writeErr(w, req.ID, errCodeGateway, callErr, nil)
 			return
 		}
-		toolName = params.Name
+		service, toolName = scope, params.Name
 	} else {
-		// 命名空间路由：完整名 = <server>__<tool>。server 名不含 "__"（注册时校验），
-		// 故按已知 server 名集合前缀匹配是唯一且无歧义的。
+		// 命名空间路由：完整名 = <server>__<tool>。
 		found := false
-		for name, si := range servers {
+		for name, available := range servers {
 			if after, ok := strings.CutPrefix(params.Name, name+nsSep); ok {
-				info, toolName, found = si, after, true
+				service, instances, toolName, found = name, available, after, true
 				break
 			}
 		}
@@ -332,7 +339,7 @@ func (p *Plane) handleToolsCall(w http.ResponseWriter, r *http.Request, req *wir
 		}
 	}
 
-	res, err := p.callToolHealed(r.Context(), sess, info, toolName, params)
+	res, err := p.callToolHealed(r.Context(), sess, service, instances, toolName, params)
 	if err != nil {
 		callErr = err.Error()
 		// 上游 JSON-RPC error 原样透传（设计共识 Q7）。
@@ -341,20 +348,19 @@ func (p *Plane) handleToolsCall(w http.ResponseWriter, r *http.Request, req *wir
 			writeErr(w, req.ID, int(we.Code), we.Message, we.Data)
 			return
 		}
-		writeErr(w, req.ID, errCodeGateway, "call failed via "+info.Name+": "+err.Error(), nil)
+		writeErr(w, req.ID, errCodeGateway, "call failed via "+service+": "+err.Error(), nil)
 		return
 	}
 	callOK = true
 	writeResult(w, req.ID, res)
 }
 
-// callToolHealed 执行一次 tools/call；传输/会话级错误时丢弃旧上游会话、重建后重试一次（A1）。
-// 上游 JSON-RPC 协议错误与 ctx 取消/超时不触发重建。
-func (p *Plane) callToolHealed(ctx context.Context, sess *agentSession, info registry.ServerInfo, toolName string, params mcp.CallToolParams) (*mcp.CallToolResult, error) {
+// callToolHealed 执行 tools/call。传输错误只失效绑定供后续请求重连，不自动重放已发出的工具调用。
+func (p *Plane) callToolHealed(ctx context.Context, sess *agentSession, service string, instances []registry.ServerInfo, toolName string, params mcp.CallToolParams) (*mcp.CallToolResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.ToolsCallTimeout)
 	defer cancel()
 	var res *mcp.CallToolResult
-	err := p.withUpstream(ctx, sess, info, func(cs *mcp.ClientSession) error {
+	err := p.withUpstream(ctx, sess, service, instances, false, func(cs *mcp.ClientSession) error {
 		var err error
 		res, err = cs.CallTool(ctx, &mcp.CallToolParams{
 			Name:           toolName,
@@ -367,11 +373,11 @@ func (p *Plane) callToolHealed(ctx context.Context, sess *agentSession, info reg
 	return res, err
 }
 
-// withUpstream 在指定上游会话上执行 fn；传输/会话级错误时丢弃旧会话、重连后重试一次（A1）。
-// call 与 list 两条路径共用，避免自愈逻辑重复（评审 #7）。
-func (p *Plane) withUpstream(ctx context.Context, sess *agentSession, info registry.ServerInfo, fn func(*mcp.ClientSession) error) error {
+// withUpstream 在当前会话绑定的服务实例上执行 fn。
+// allowRetry 仅用于 tools/list 等只读操作；tools/call 传 false，传输失败只失效绑定，不自动重放。
+func (p *Plane) withUpstream(ctx context.Context, sess *agentSession, service string, instances []registry.ServerInfo, allowRetry bool, fn func(*mcp.ClientSession) error) error {
 	run := func() error {
-		cs, err := sess.upstream(ctx, info, p.Mgr)
+		cs, err := sess.upstreamForService(ctx, service, instances, p.Mgr)
 		if err != nil {
 			return err
 		}
@@ -381,8 +387,11 @@ func (p *Plane) withUpstream(ctx context.Context, sess *agentSession, info regis
 	if err == nil || isProtocolError(err) || isCtxErr(err) || isLifecycleErr(err) {
 		return err
 	}
-	logx.Infof("[mcp] upstream session to %s broken (%v), reconnecting once", info.Name, err)
-	sess.invalidateUpstream(info.Name)
+	logx.Infof("[mcp] upstream session to %s broken (%v), invalidating binding", service, err)
+	sess.invalidateUpstream(service)
+	if !allowRetry {
+		return err
+	}
 	return run()
 }
 

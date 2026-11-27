@@ -71,7 +71,9 @@ func (a *Admin) AdminRoutes() []rest.Route {
 	return []rest.Route{
 		{Method: http.MethodPost, Path: "/_admin/mcp-servers", Handler: a.HandleRegister},
 		{Method: http.MethodDelete, Path: "/_admin/mcp-servers/:server", Handler: a.deregister},
+		{Method: http.MethodDelete, Path: "/_admin/mcp-servers/:server/:instance", Handler: a.deregisterInstance},
 		{Method: http.MethodPost, Path: "/_admin/mcp-servers/:server/heartbeat", Handler: a.heartbeat},
+		{Method: http.MethodDelete, Path: "/_admin/mcp-sessions/:id", Handler: a.kickSession},
 	}
 }
 
@@ -82,6 +84,26 @@ func (a *Admin) deregister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.HandleDeregister(w, r, name)
+}
+
+func (a *Admin) deregisterInstance(w http.ResponseWriter, r *http.Request) {
+	vars := pathvar.Vars(r)
+	name, ok := vars["server"]
+	instanceID, idOK := vars["instance"]
+	if !ok || !idOK {
+		http.Error(w, "missing server or instance id", http.StatusBadRequest)
+		return
+	}
+	a.HandleDeregisterInstance(w, r, name, instanceID)
+}
+
+func (a *Admin) kickSession(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathvar.Vars(r)["id"]
+	if !ok {
+		http.Error(w, "missing session id", http.StatusBadRequest)
+		return
+	}
+	a.HandleKickSession(w, r, id)
 }
 
 func (a *Admin) heartbeat(w http.ResponseWriter, r *http.Request) {
