@@ -26,7 +26,45 @@ func TestApplyEventAndSnapshot(t *testing.T) {
 	}
 }
 
-// TestDirectoryIntegration 验证两个实例的全局可见、主动删除和实例 lease 清理。
+// TestDirectoryLeaseExpiryWithoutClose 模拟进程失去控制：停止 KeepAlive 但不 Revoke，
+// 目录记录必须由实例 lease 自然到期清除。
+func TestDirectoryLeaseExpiryWithoutClose(t *testing.T) {
+	endpoint := os.Getenv("ETCD_TEST_ENDPOINTS")
+	if endpoint == "" {
+		t.Skip("ETCD_TEST_ENDPOINTS not set")
+	}
+	cli, err := clientv3.New(clientv3.Config{Endpoints: []string{endpoint}, DialTimeout: 3 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	ctx := context.Background()
+	_, _ = cli.Delete(ctx, "/mcp-gateway/session-directory-crash-it/", clientv3.WithPrefix())
+
+	observer := New(ctx, cli, "/mcp-gateway/session-directory-crash-it", "observer", 30)
+	defer observer.Close()
+	owner := New(ctx, cli, "/mcp-gateway/session-directory-crash-it", "owner", 2)
+	owner.Publish(Entry{ID: "crash-session", CreatedAt: time.Now()})
+	deadline := time.Now().Add(3 * time.Second)
+	for len(observer.List()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("session was not published before crash simulation")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 不调用 Close/Revoke，只停止目录协程和 KeepAlive，让 etcd 按 TTL 删除。
+	owner.cancel()
+	owner.wg.Wait()
+	deadline = time.Now().Add(5 * time.Second)
+	for len(observer.List()) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("crashed owner session did not expire: %+v", observer.List())
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+}
+
 func TestDirectoryIntegration(t *testing.T) {
 	endpoint := os.Getenv("ETCD_TEST_ENDPOINTS")
 	if endpoint == "" {

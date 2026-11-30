@@ -1,5 +1,7 @@
 # 多网关 Nginx 前置入口
 
+> **验证状态：本配置尚未执行 `nginx -t` 或真实 Nginx 流量测试。**当前多实例行为通过 `scripts/testlb` 模拟代理验证。上线前必须补做配置解析、seed 头覆盖写入，以及 initialize→tools/call 的同 owner 验证。
+
 `nginx.conf` 是生产多网关的前置 L7 代理参考配置，对应 `docs/design/2026-11-26-multi-instance.md` 第 7-9 节。将文件放入或由主配置在 Nginx `http {}` 上下文中 `include`，并把示例地址 `gateway-a.internal:8080`、`gateway-b.internal:8080` 替换为实际网关地址。
 
 ## 两个 upstream 是同一批网关

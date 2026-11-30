@@ -230,15 +230,16 @@ func (p *Plane) proxy(w http.ResponseWriter, r *http.Request, targets []string, 
 	defer func() {
 		if p.Obs != nil {
 			p.Obs.RecordCall(obs.CallRecord{
-				CreatedAt:  start,
-				Instance:   p.Instance,
-				Plane:      "api",
-				SourceIP:   obs.ClientIP(r),
-				Target:     r.URL.Path,
-				DurationMS: time.Since(start).Milliseconds(),
-				OK:         rec.status < 500,
-				Error:      rec.errText,
-				Attempts:   rec.attempts,
+				CreatedAt:        start,
+				Instance:         p.Instance,
+				Plane:            "api",
+				SourceIP:         obs.ClientIP(r),
+				Target:           r.URL.Path,
+				DurationMS:       time.Since(start).Milliseconds(),
+				OK:               rec.status < 500,
+				Error:            rec.errText,
+				Attempts:         rec.attempts,
+				UpstreamInstance: rec.upstreamInstance,
 			})
 		}
 	}()
@@ -266,6 +267,7 @@ func (p *Plane) attempt(ctx context.Context, rec *statusRecorder, r *http.Reques
 		rec.WriteHeader(http.StatusBadGateway)
 		return
 	}
+	rec.upstreamInstance = target.Host
 
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -323,10 +325,11 @@ func writeProxyError(w http.ResponseWriter, status int, msg string) {
 // statusRecorder 捕获响应状态码和尝试次数供调用信息使用。
 type statusRecorder struct {
 	http.ResponseWriter
-	status   int
-	errText  string
-	attempts int
-	wrote    bool
+	status           int
+	errText          string
+	attempts         int
+	upstreamInstance string
+	wrote            bool
 }
 
 func (s *statusRecorder) WriteHeader(code int) {

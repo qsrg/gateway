@@ -101,17 +101,18 @@ func selectInstance(sessionID, service string, instances []registry.ServerInfo) 
 	return selected, true
 }
 
-// upstreamForService 按当前会话选择并绑定一个上游实例。
-func (s *agentSession) upstreamForService(ctx context.Context, service string, instances []registry.ServerInfo, mgr *UpstreamManager) (*mcp.ClientSession, error) {
+// upstreamForService 按当前会话选择并绑定一个上游实例，并返回实际选中的实例信息。
+func (s *agentSession) upstreamForService(ctx context.Context, service string, instances []registry.ServerInfo, mgr *UpstreamManager) (registry.ServerInfo, *mcp.ClientSession, error) {
 	// 注册表已摘除当前绑定实例时，不等到 onRemove 才失效。
 	if bound := s.binding(service); bound != nil && !containsInstance(instances, bound.info) {
 		s.invalidateUpstreamInstance(service, bound.instanceID)
 	}
 	info, ok := selectInstance(s.id, service, instances)
 	if !ok {
-		return nil, fmt.Errorf("%w: %s", errNoMCPInstance, service)
+		return registry.ServerInfo{}, nil, fmt.Errorf("%w: %s", errNoMCPInstance, service)
 	}
-	return s.upstream(ctx, info, mgr)
+	cs, err := s.upstream(ctx, info, mgr)
+	return info, cs, err
 }
 
 func containsInstance(instances []registry.ServerInfo, expected registry.ServerInfo) bool {
@@ -189,19 +190,24 @@ func (s *agentSession) upstream(ctx context.Context, info registry.ServerInfo, m
 	return cs, err
 }
 
-// invalidateUpstream 用于会话自愈：丢弃该服务当前绑定并递增代际。
-func (s *agentSession) invalidateUpstream(name string) {
+// invalidateUpstreamIf 仅在当前仍是失败调用实际使用的绑定时清理。
+// 若其他并发调用已换成新绑定，旧调用的失败不得误删它。
+func (s *agentSession) invalidateUpstreamIf(name string, expected *upstreamBinding) bool {
+	if expected == nil {
+		return false
+	}
 	s.mu.Lock()
+	current := s.upstreams[name]
+	if current != expected {
+		s.mu.Unlock()
+		return false
+	}
 	s.gens[name]++
-	binding, ok := s.upstreams[name]
-	if ok {
-		delete(s.upstreams, name)
-	}
+	delete(s.upstreams, name)
 	s.mu.Unlock()
-	if ok {
-		_ = binding.cs.Close()
-		s.notifyUpdate()
-	}
+	_ = expected.cs.Close()
+	s.notifyUpdate()
+	return true
 }
 
 // invalidateUpstreamInstance 仅清理绑定指定实例的会话；进行中的同实例握手也作废。

@@ -32,6 +32,9 @@
         <el-table-column prop="Plane" label="面" width="70" />
         <el-table-column prop="Instance" label="实例" width="170" show-overflow-tooltip />
         <el-table-column prop="Target" label="目标" min-width="200" show-overflow-tooltip />
+        <el-table-column prop="UpstreamInstance" label="上游实例" width="150" show-overflow-tooltip>
+          <template #default="{ row }">{{ row.UpstreamInstance || '—' }}</template>
+        </el-table-column>
         <el-table-column prop="SourceIP" label="来源 IP" width="120" />
         <el-table-column label="耗时" width="90">
           <template #default="{ row }">{{ row.DurationMS }}ms</template>

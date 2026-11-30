@@ -242,7 +242,7 @@ func (p *Plane) handleToolsList(w http.ResponseWriter, r *http.Request, req *wir
 			defer cancel()
 			var tools []*mcp.Tool
 			// 每个服务只访问当前会话绑定的一个实例，不让副本重复贡献工具。
-			err := p.withUpstream(ctx, sess, svc.name, svc.instances, true, func(cs *mcp.ClientSession) error {
+			_, err := p.withUpstream(ctx, sess, svc.name, svc.instances, true, func(cs *mcp.ClientSession) error {
 				var err error
 				tools, err = listToolsPaged(ctx, cs)
 				return err
@@ -281,18 +281,20 @@ func (p *Plane) handleToolsCall(w http.ResponseWriter, r *http.Request, req *wir
 		callOK  bool
 		callErr string
 	)
+	var upstreamInstance string
 	defer func() {
 		if p.Obs != nil {
 			p.Obs.RecordCall(obs.CallRecord{
-				CreatedAt:  start,
-				Instance:   p.Instance,
-				Plane:      "mcp",
-				SourceIP:   obs.ClientIP(r),
-				SessionID:  sess.id,
-				Target:     callTarget(req, scope),
-				DurationMS: time.Since(start).Milliseconds(),
-				OK:         callOK,
-				Error:      callErr,
+				CreatedAt:        start,
+				Instance:         p.Instance,
+				Plane:            "mcp",
+				SourceIP:         obs.ClientIP(r),
+				SessionID:        sess.id,
+				Target:           callTarget(req, scope),
+				DurationMS:       time.Since(start).Milliseconds(),
+				OK:               callOK,
+				Error:            callErr,
+				UpstreamInstance: upstreamInstance,
 			})
 		}
 	}()
@@ -339,7 +341,7 @@ func (p *Plane) handleToolsCall(w http.ResponseWriter, r *http.Request, req *wir
 		}
 	}
 
-	res, err := p.callToolHealed(r.Context(), sess, service, instances, toolName, params)
+	res, upstreamInstance, err := p.callToolHealed(r.Context(), sess, service, instances, toolName, params)
 	if err != nil {
 		callErr = err.Error()
 		// 上游 JSON-RPC error 原样透传（设计共识 Q7）。
@@ -348,19 +350,20 @@ func (p *Plane) handleToolsCall(w http.ResponseWriter, r *http.Request, req *wir
 			writeErr(w, req.ID, int(we.Code), we.Message, we.Data)
 			return
 		}
-		writeErr(w, req.ID, errCodeGateway, "call failed via "+service+": "+err.Error(), nil)
+		writeErr(w, req.ID, errCodeGateway, "call failed via "+service+"["+upstreamInstance+"]: "+err.Error(), nil)
 		return
 	}
 	callOK = true
 	writeResult(w, req.ID, res)
 }
 
-// callToolHealed 执行 tools/call。传输错误只失效绑定供后续请求重连，不自动重放已发出的工具调用。
-func (p *Plane) callToolHealed(ctx context.Context, sess *agentSession, service string, instances []registry.ServerInfo, toolName string, params mcp.CallToolParams) (*mcp.CallToolResult, error) {
+// callToolHealed 执行 tools/call，并返回实际选中的上游实例 ID。
+// 传输错误只失效绑定供后续请求重连，不自动重放已发出的工具调用。
+func (p *Plane) callToolHealed(ctx context.Context, sess *agentSession, service string, instances []registry.ServerInfo, toolName string, params mcp.CallToolParams) (*mcp.CallToolResult, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.ToolsCallTimeout)
 	defer cancel()
 	var res *mcp.CallToolResult
-	err := p.withUpstream(ctx, sess, service, instances, false, func(cs *mcp.ClientSession) error {
+	instanceID, err := p.withUpstream(ctx, sess, service, instances, false, func(cs *mcp.ClientSession) error {
 		var err error
 		res, err = cs.CallTool(ctx, &mcp.CallToolParams{
 			Name:           toolName,
@@ -370,29 +373,34 @@ func (p *Plane) callToolHealed(ctx context.Context, sess *agentSession, service 
 		})
 		return err
 	})
-	return res, err
+	return res, instanceID, err
 }
 
-// withUpstream 在当前会话绑定的服务实例上执行 fn。
+// withUpstream 在当前会话绑定的服务实例上执行 fn，并返回实际选中的实例 ID。
 // allowRetry 仅用于 tools/list 等只读操作；tools/call 传 false，传输失败只失效绑定，不自动重放。
-func (p *Plane) withUpstream(ctx context.Context, sess *agentSession, service string, instances []registry.ServerInfo, allowRetry bool, fn func(*mcp.ClientSession) error) error {
-	run := func() error {
-		cs, err := sess.upstreamForService(ctx, service, instances, p.Mgr)
+func (p *Plane) withUpstream(ctx context.Context, sess *agentSession, service string, instances []registry.ServerInfo, allowRetry bool, fn func(*mcp.ClientSession) error) (string, error) {
+	run := func() (string, *upstreamBinding, error) {
+		before := sess.binding(service)
+		info, cs, err := sess.upstreamForService(ctx, service, instances, p.Mgr)
 		if err != nil {
-			return err
+			return info.InstanceID, before, err
 		}
-		return fn(cs)
+		// after 是本次调用实际使用的绑定；可能是刚建立的，也可能是复用的。
+		after := sess.binding(service)
+		return info.InstanceID, after, fn(cs)
 	}
-	err := run()
+	instanceID, usedBinding, err := run()
 	if err == nil || isProtocolError(err) || isCtxErr(err) || isLifecycleErr(err) {
-		return err
+		return instanceID, err
 	}
-	logx.Infof("[mcp] upstream session to %s broken (%v), invalidating binding", service, err)
-	sess.invalidateUpstream(service)
+	logx.Infof("[mcp] upstream session to %s[%s] broken (%v), invalidating binding", service, instanceID, err)
+	// 只有 map 中仍是本次调用使用的绑定时才清理，避免误删并发新建绑定。
+	sess.invalidateUpstreamIf(service, usedBinding)
 	if !allowRetry {
-		return err
+		return instanceID, err
 	}
-	return run()
+	instanceID, _, err = run()
+	return instanceID, err
 }
 
 func isProtocolError(err error) bool {

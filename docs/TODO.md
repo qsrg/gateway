@@ -19,7 +19,11 @@
 
 ### 已知小项（缓办）
 
-- [ ] **invalidateUpstream 比较后删除（compare-and-delete）**：旧 cs 的并发失败可能误删后续新建的健康 cs（评审搁置项，基线遗留语义）。修法：invalidate 时校验 map 中指针与失败时持有的一致再删除。
+- [ ] **Nginx 参考配置实测**：当前多实例行为由 testlb 验证；上线前必须用真实 Nginx 执行 `nginx -t`，并验证 seed 头与 initialize→tools/call 同 owner。
+- [ ] **故障实例被动避让**：已确认 lease 摘除前可能持续命中死实例，用户决定暂缓；后续做失败实例过滤 + 冷却恢复。
+- [ ] **会话目录异步化**：已确认同步 Put/Delete 可能阻塞调用路径，用户决定暂缓；后续可改本地期望状态 + 后台合并同步。
+
+- [x] **invalidateUpstream 比较后删除（compare-and-delete）**：2026-11-27 已修复为 `invalidateUpstreamIf`，旧调用失败不会误删并发新建的健康绑定，并有确定性交错测试。
 - [ ] 新增回归测试的验收步骤固化为「必须在旧实现上失败」（评审建议，已在 readTail/生命周期测试上执行）。
 
 ### 本轮做（部署化 + 测试）

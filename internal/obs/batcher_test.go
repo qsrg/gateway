@@ -132,7 +132,7 @@ func TestMySQLIntegration(t *testing.T) {
 	}
 
 	// 异步路径：调用信息等待 tick flush 后可查，过滤生效。
-	store.RecordCall(CallRecord{Instance: "it:1", Plane: "mcp", Target: "demo1__echo", DurationMS: 12, OK: true})
+	store.RecordCall(CallRecord{Instance: "it:1", Plane: "mcp", Target: "demo1__echo", DurationMS: 12, OK: true, UpstreamInstance: "demo1-i1"})
 	store.RecordCall(CallRecord{Instance: "it:1", Plane: "api", Target: "/api/demo/x", DurationMS: 3, OK: false, Error: "boom"})
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -155,6 +155,9 @@ func TestMySQLIntegration(t *testing.T) {
 	}
 	if cp.Total != 1 || cp.Items[0].Target != "demo1__echo" {
 		t.Fatalf("plane filter = %+v", cp)
+	}
+	if cp.Items[0].UpstreamInstance != "demo1-i1" {
+		t.Fatalf("upstream instance = %q, want demo1-i1", cp.Items[0].UpstreamInstance)
 	}
 	cp, err = store.QueryCalls(Query{Status: "error"})
 	if err != nil {

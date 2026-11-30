@@ -8,16 +8,17 @@ import (
 
 // CallRecord 是一次经过网关的调用记录（MCP 工具调用或常规 API 转发）。
 type CallRecord struct {
-	CreatedAt  time.Time
-	Instance   string
-	Plane      string // mcp | api
-	SourceIP   string
-	SessionID  string
-	Target     string // 工具全名或请求路径
-	DurationMS int64
-	OK         bool
-	Error      string
-	Attempts   int // 转发尝试次数；0 表示未选择到实例，1 表示未重试
+	CreatedAt        time.Time
+	Instance         string
+	Plane            string // mcp | api
+	SourceIP         string
+	SessionID        string
+	Target           string // 工具全名或请求路径
+	DurationMS       int64
+	OK               bool
+	Error            string
+	Attempts         int    // 转发尝试次数；0 表示未选择到实例，1 表示未重试
+	UpstreamInstance string // MCP 上游实例 ID；常规 API 为选中的 host:port
 }
 
 // AuditRecord 是一条管理操作审计。

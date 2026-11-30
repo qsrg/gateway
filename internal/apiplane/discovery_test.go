@@ -146,6 +146,9 @@ func TestRetryConnectFailureSwitchesInstance(t *testing.T) {
 	if call.Attempts != 2 || !call.OK || !strings.Contains(call.Error, "first attempt") {
 		t.Fatalf("call = %+v, want attempts=2 and first error retained", call)
 	}
+	if want := strings.TrimPrefix(alive.URL, "http://"); call.UpstreamInstance != want {
+		t.Fatalf("upstream instance = %q, want %q", call.UpstreamInstance, want)
+	}
 	if atomic.LoadInt32(hits) != 1 {
 		t.Fatalf("alive hits = %d, want 1", *hits)
 	}
