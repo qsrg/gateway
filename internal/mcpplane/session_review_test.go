@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"gateway/internal/registry"
+	"github.com/qsrg/gateway/internal/registry"
 )
 
 // TestUpstreamDoesNotBlockOthers 评审 #1 回归：死 server 的慢建连不得阻塞同会话其他 server。

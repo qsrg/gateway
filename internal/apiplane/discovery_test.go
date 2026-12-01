@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"gateway/internal/discovery"
-	"gateway/internal/obs"
+	"github.com/qsrg/gateway/internal/discovery"
+	"github.com/qsrg/gateway/internal/obs"
 )
 
 type captureStore struct {

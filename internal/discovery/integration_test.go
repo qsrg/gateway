@@ -8,8 +8,8 @@ import (
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
-	"gateway/internal/discovery"
-	"gateway/pkg/apireg"
+	"github.com/qsrg/gateway/internal/discovery"
+	"github.com/qsrg/gateway/pkg/apireg"
 )
 
 // TestEtcdIntegration 需要真实 etcd：ETCD_TEST_ENDPOINTS=127.0.0.1:2379。

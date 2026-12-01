@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"gateway/pkg/apireg"
+	"github.com/qsrg/gateway/pkg/apireg"
 )
 
 func main() {

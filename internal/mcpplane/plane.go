@@ -7,7 +7,7 @@ import (
 	"github.com/zeromicro/go-zero/rest"
 	"github.com/zeromicro/go-zero/rest/pathvar"
 
-	"gateway/internal/registry"
+	"github.com/qsrg/gateway/internal/registry"
 )
 
 // New 按依赖组装 MCP 面。

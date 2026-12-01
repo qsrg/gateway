@@ -13,7 +13,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"gateway/internal/registry"
+	"github.com/qsrg/gateway/internal/registry"
 )
 
 // gatedUpstream 包装真实 MCP 上游：release 之前所有请求（含握手）挂起；

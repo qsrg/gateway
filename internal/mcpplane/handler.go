@@ -16,8 +16,8 @@ import (
 
 	"github.com/zeromicro/go-zero/core/logx"
 
-	"gateway/internal/obs"
-	"gateway/internal/registry"
+	"github.com/qsrg/gateway/internal/obs"
+	"github.com/qsrg/gateway/internal/registry"
 )
 
 // 网关自定义 JSON-RPC 错误码（-32000 区间，避开 MCP/JSON-RPC 标准码）。

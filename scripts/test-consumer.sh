@@ -11,11 +11,11 @@ cat > client.go <<'EOF'
 package client
 
 import (
-	_ "gateway/pkg/apireg"
+	_ "github.com/qsrg/gateway/pkg/apireg"
 	_ "github.com/zeromicro/go-zero/core/logx"
 )
 EOF
-GOWORK=off go mod edit -require=gateway/pkg/apireg@v0.0.0 -replace="gateway/pkg/apireg=$ROOT/pkg/apireg"
+GOWORK=off go mod edit -require=github.com/qsrg/gateway/pkg/apireg@v0.1.0 -replace="github.com/qsrg/gateway/pkg/apireg=$ROOT/pkg/apireg"
 GOWORK=off go mod edit -require=github.com/zeromicro/go-zero@v1.10.3
 GOWORK=off go mod tidy
 GOWORK=off go build ./...

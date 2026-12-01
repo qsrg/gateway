@@ -7,7 +7,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"gateway/internal/registry"
+	"github.com/qsrg/gateway/internal/registry"
 )
 
 // UpstreamManager 负责建立网关→上游 MCP Server 的客户端会话。

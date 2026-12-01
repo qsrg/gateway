@@ -10,8 +10,8 @@ import (
 
 	"github.com/zeromicro/go-zero/core/logx"
 
-	"gateway/internal/obs"
-	"gateway/internal/registry"
+	"github.com/qsrg/gateway/internal/obs"
+	"github.com/qsrg/gateway/internal/registry"
 )
 
 // Admin 是 MCP 服务实例注册的管理逻辑。/_admin 与控制台共用 Do* 实现。

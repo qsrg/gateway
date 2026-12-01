@@ -104,12 +104,13 @@ TTL:   10 秒，自动 KeepAlive
 
 ### 微服务接入
 
-接入包是独立 Go module，不依赖 go-zero，也不会把网关的 go-zero/clientv3 版本传给业务服务。当前以本地源码分发，业务模块按实际相对/绝对路径配置：
+接入包是独立 Go module，不依赖 go-zero，也不会把网关的 go-zero/clientv3 版本传给业务服务。业务模块可直接引入远程版本：
 
 ```go
-require gateway/pkg/apireg v0.0.0
-replace gateway/pkg/apireg => ../gateway/pkg/apireg
+require github.com/qsrg/gateway/pkg/apireg v0.1.0
 ```
+
+本地源码开发时，可按实际相对/绝对路径添加 `replace github.com/qsrg/gateway/pkg/apireg => ../gateway/pkg/apireg`。
 
 ```go
 registration, err := apireg.Register(apireg.Config{
@@ -121,7 +122,7 @@ if err != nil { return err }
 defer registration.Close() // 退出前主动注销
 ```
 
-导入包为 `gateway/pkg/apireg`。若后续提供远程模块地址，只需发布该子模块并移除本地 `replace`。可运行示例：
+导入包为 `github.com/qsrg/gateway/pkg/apireg`。可运行示例：
 
 ```bash
 go build -o bin/demo-api-upstream ./cmd/demo-api-upstream

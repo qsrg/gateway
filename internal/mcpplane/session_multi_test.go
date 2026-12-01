@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"gateway/internal/registry"
+	"github.com/qsrg/gateway/internal/registry"
 )
 
 func TestMultiInstanceBindingAndRemoval(t *testing.T) {

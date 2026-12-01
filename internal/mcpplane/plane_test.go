@@ -12,7 +12,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"gateway/internal/registry"
+	"github.com/qsrg/gateway/internal/registry"
 )
 
 // startUpstream 起一个真实的 Streamable HTTP MCP 假上游，echo 工具返回 echoPrefix+message。

@@ -15,12 +15,12 @@ import (
 
 	"github.com/zeromicro/go-zero/core/logx"
 
-	"gateway/internal/apiplane"
-	"gateway/internal/discovery"
-	"gateway/internal/mcpplane"
-	"gateway/internal/obs"
-	"gateway/internal/registry"
-	"gateway/internal/sessiondir"
+	"github.com/qsrg/gateway/internal/apiplane"
+	"github.com/qsrg/gateway/internal/discovery"
+	"github.com/qsrg/gateway/internal/mcpplane"
+	"github.com/qsrg/gateway/internal/obs"
+	"github.com/qsrg/gateway/internal/registry"
+	"github.com/qsrg/gateway/internal/sessiondir"
 )
 
 // API 是控制台后端。所有写操作复用 mcpplane.Admin 的核心逻辑（Do*），不带 token。

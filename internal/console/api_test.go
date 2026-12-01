@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"gateway/internal/apiplane"
-	"gateway/internal/mcpplane"
-	"gateway/internal/obs"
-	"gateway/internal/registry"
+	"github.com/qsrg/gateway/internal/apiplane"
+	"github.com/qsrg/gateway/internal/mcpplane"
+	"github.com/qsrg/gateway/internal/obs"
+	"github.com/qsrg/gateway/internal/registry"
 )
 
 func newTestAPI(t *testing.T) *API {

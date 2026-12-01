@@ -14,14 +14,14 @@ import (
 	"github.com/zeromicro/go-zero/rest"
 	clientv3 "go.etcd.io/etcd/client/v3"
 
-	"gateway/internal/apiplane"
-	"gateway/internal/config"
-	"gateway/internal/console"
-	"gateway/internal/discovery"
-	"gateway/internal/mcpplane"
-	"gateway/internal/obs"
-	"gateway/internal/registry"
-	"gateway/internal/sessiondir"
+	"github.com/qsrg/gateway/internal/apiplane"
+	"github.com/qsrg/gateway/internal/config"
+	"github.com/qsrg/gateway/internal/console"
+	"github.com/qsrg/gateway/internal/discovery"
+	"github.com/qsrg/gateway/internal/mcpplane"
+	"github.com/qsrg/gateway/internal/obs"
+	"github.com/qsrg/gateway/internal/registry"
+	"github.com/qsrg/gateway/internal/sessiondir"
 )
 
 const version = "0.4.1"

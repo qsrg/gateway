@@ -3,7 +3,7 @@ package mcpplane
 import (
 	"testing"
 
-	"gateway/internal/obs"
+	"github.com/qsrg/gateway/internal/obs"
 )
 
 type observabilityStore struct {

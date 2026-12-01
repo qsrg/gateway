@@ -1,4 +1,4 @@
-module gateway/pkg/apireg
+module github.com/qsrg/gateway/pkg/apireg
 
 go 1.22
 

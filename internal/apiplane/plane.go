@@ -22,8 +22,8 @@ import (
 	"github.com/zeromicro/go-zero/core/conf"
 	"github.com/zeromicro/go-zero/core/logx"
 
-	"gateway/internal/discovery"
-	"gateway/internal/obs"
+	"github.com/qsrg/gateway/internal/discovery"
+	"github.com/qsrg/gateway/internal/obs"
 )
 
 // RouteRule 是一条显式前缀路由。Service 与 Upstreams 必须且只能配置一个。

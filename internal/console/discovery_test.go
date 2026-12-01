@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"gateway/internal/apiplane"
-	"gateway/internal/discovery"
+	"github.com/qsrg/gateway/internal/apiplane"
+	"github.com/qsrg/gateway/internal/discovery"
 )
 
 func TestAPIServicesView(t *testing.T) {
