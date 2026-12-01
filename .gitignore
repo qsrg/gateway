@@ -14,4 +14,4 @@ var/
 
 # IDE 与本地工具配置
 .idea/
-.claude/settings.local.json
+.claude/
